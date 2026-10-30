@@ -53,7 +53,9 @@ Do not share `.mcp.json`, `.runtime`, virtual environments, `extension/local-con
 ## Troubleshooting
 
 - **Missing client CLI:** put `codex` or `claude` on PATH, or choose `generic`.
-- **Extension disconnected:** check the loaded extension, signed-in Onshape tab, and loopback port 8766. Browser and server must share the same host.
+- **Waiting for local bridge / `ERR_CONNECTION_REFUSED`:** the local server is not listening on port 8766. Start the AI client with the Onshape Native server enabled (or run `uv run python scripts/bridge.py` for standalone use). Signing into Onshape alone does not start this server. Once enabled with **Connect**, the extension retries automatically after bridge interruptions and browser restarts; **Disconnect** stops retries.
+- **Connect does nothing / “Receiving end does not exist”:** the browser cannot reach the extension's background worker. Version 0.4.2 shows **Reload extension** in the popup for this condition. Click it, then reopen the popup. For an older version, use **Reload** on the browser's extensions page. An “Inactive” worker alone is normal when disconnected; it does not mean the extension is disabled.
+- **Pairing rejected:** another browser may already be connected, or the extension and server use different pairing data. Check `bridge_status`, load the extension directory printed by your installer, and reuse the existing runtime when updating. Do not regenerate pairing merely because the bridge is temporarily offline.
 - **Old tool behavior:** rerun the installer and restart the client; plugin installations contain separate source copies.
 - **New extension location:** remove the old unpacked extension and load the printed directory.
 

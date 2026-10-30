@@ -4,19 +4,14 @@ import {tabContext} from "./tab-context.js";
 import {displayCommand} from "./display-adapter.js";
 import {createEditorTabs, matchesEditor, editorUrl} from "./editor-tabs.js";
 import {BRIDGE_TOKEN} from "./local-config.js";
+import {createConnection} from "./connection.js";
 
-let socket = null;
-let heartbeat = null;
-let inFlight = false;
-const BASE = "ws://127.0.0.1:8766/extension";
 const editors = createEditorTabs(chrome, async (tabId, target) => {
   const results = await chrome.scripting.executeScript({target: {tabId}, world: "MAIN",
     func: pageCommand, args: [{kind: "editor_health", target}]});
   return results[0]?.result;
 });
 chrome.tabs.onRemoved.addListener(id => { editors.forget(id).catch(() => {}); });
-
-async function settings() { return chrome.storage.local.get(["enabled"]); }
 
 async function resolveTab(job) {
   const tabs = await chrome.tabs.query({url: "https://cad.onshape.com/*"});
@@ -46,58 +41,22 @@ async function execute(job) {
   return {...results[0].result, tab_id:tab.id};
 }
 
-async function connect() {
-  const config = await settings();
-  if (!config.enabled || !BRIDGE_TOKEN || socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) return;
-  const current = new WebSocket(BASE);
-  socket = current;
-  current.onopen = () => current.send(JSON.stringify({type: "hello", token: BRIDGE_TOKEN,
-    version:chrome.runtime.getManifest().version,
-    capabilities:["tab_context_v1", "assembly_sidebar_map_v1", "display_v1", "native_modeling_v1", "element_revision_v1", "editor_tabs_v1"]}));
-  current.onmessage = async event => {
-    let message;
-    try { message = JSON.parse(event.data); } catch { return; }
-    if (message.type === "ready") {
-      chrome.action.setBadgeText({text: "ON"});
-      clearInterval(heartbeat);
-      heartbeat = setInterval(() => { if (current.readyState === WebSocket.OPEN) current.send(JSON.stringify({type: "ping"})); }, 20000);
-      return;
-    }
-    if (message.type !== "command") return;
-    let result;
-    if (inFlight) result = {error: "Previous command still running; inspect state before continuing."};
-    else {
-      inFlight = true;
-      try {
-        result = await execute(message.job);
-        if (JSON.stringify(result).length > 96 * 1024 * 1024 - 1024) result = {error: "Result too large; inspect state and narrow the query."};
-      } catch (error) {
-        // No request headers, cookies, or stack dumps in bridge errors.
-        result = {error: String(error.message || "Page execution failed").slice(0, 500)};
-      } finally { inFlight = false; }
-    }
-    if (current.readyState === WebSocket.OPEN) current.send(JSON.stringify({type: "result", id: message.id, result}));
-  };
-  current.onclose = () => {
-    if (socket !== current) return;
-    socket = null; clearInterval(heartbeat); chrome.action.setBadgeText({text: "OFF"});
-  };
-  current.onerror = () => current.close();
-}
-
-chrome.alarms.create("native-reconnect", {periodInMinutes: .5});
-chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "native-reconnect") connect(); });
-chrome.runtime.onStartup.addListener(connect);
+const connection = createConnection({browser: chrome, token: BRIDGE_TOKEN, execute});
+const resume = () => connection.resume().catch(() => {});
+// Register listeners synchronously so a cold worker can receive the popup request.
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "native-reconnect") resume(); });
+chrome.runtime.onStartup.addListener(resume);
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   // Only this extension's popup can manage its connection; no page messaging.
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html")) return;
-  if (message.type === "connect") {
-    if (socket) socket.close(); socket = null;
-    connect().then(() => reply({ok: true})); return true;
-  }
-  if (message.type === "status") reply({connected: socket?.readyState === WebSocket.OPEN});
-  if (message.type === "disconnect") {
-    if (socket) socket.close(); socket = null; clearInterval(heartbeat); reply({ok: true});
-  }
+  const action = {connect: connection.connect, disconnect: connection.disconnect, status: connection.resume}[message?.type];
+  if (!action) return;
+  action().then(state => reply({ok: true, ...state}), () => reply({ok: false,
+    error: "Could not read or save connection settings. Reload the extension and try again."}));
+  return true;
 });
-connect();
+// Do not reset an existing alarm on every worker wake; timers alone cannot wake it.
+chrome.alarms.get("native-reconnect").then(alarm => {
+  if (!alarm) return chrome.alarms.create("native-reconnect", {periodInMinutes: .5});
+}).catch(() => {});
+resume();
