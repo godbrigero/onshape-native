@@ -48,7 +48,7 @@ function fixture({enabled = true, token = 'test-token', execute = async () => ({
 }
 async function ready(f) {
   await f.connection.resume();
-  const socket = f.sockets.at(-1); socket.open(); await socket.receive({type: 'ready'}); return socket;
+  const socket = f.sockets.at(-1); socket.open(); await socket.receive({type: 'ready', capabilities:['chunked_response_v1']}); return socket;
 }
 
 test('a socket is not connected until the authenticated ready handshake', async () => {
@@ -200,4 +200,21 @@ test('click during the initial status read is handled once instead of ignored', 
   await click;
   assert.deepEqual(f.messages, ['status', 'connect']);
   assert.equal(f.elements.get('status').textContent, 'Connecting…');
+});
+
+test('large Unicode responses are chunked without replaying execution', async () => {
+  const result = {body:'🌍'.repeat(400000)};
+  let calls = 0;
+  const f = fixture({execute:async()=>{calls++;return result;}}), s = await ready(f);
+  await s.receive({type:'command', id:'large', job:{}});
+  const chunks = s.sent.filter(m=>m.type==='result_chunk');
+  assert(chunks.length > 1);
+  let offset = 0;
+  for (const chunk of chunks) {
+    assert.equal(chunk.id, 'large'); assert.equal(chunk.offset, offset);
+    assert(chunk.chunk.length <= 512 * 1024); offset += chunk.chunk.length;
+  }
+  assert.equal(chunks.at(-1).done, true);
+  assert.deepEqual(JSON.parse(chunks.map(c=>c.chunk).join('')), result);
+  assert.equal(calls, 1);
 });

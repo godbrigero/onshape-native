@@ -26,7 +26,11 @@ The AI client, server and Chromium browser must run on the same computer. The in
 - Traverse and edit tabs, folders and feature trees; inspect mass and materials.
 - Control visibility, camera views and mate motion; capture the viewport.
 - Open managed shadow/minimal editors, refresh stale tabs, and close task editors after verification. See [editor tabs](docs/editor-tabs.md).
+- Download individual loaded viewer parts as OBJ without an export request. See [viewer mesh downloads](docs/viewer-mesh.md) for usage and mesh-quality limits.
 - Return compact summaries, with complete saved details available through one tool: `artifact_page`.
+- Download through Onshape's internal UI export backend using official-shaped
+  paths under `/native/api/v17`. See [UI export compatibility](docs/ui-exports.md)
+  for client setup, live validation results and supported options.
 
 It prefers backend commands and provides UI fallbacks where needed. This is an **unofficial, reverse-engineered integration**: complete Onshape API/UI parity is not guaranteed, and native commands can change with Onshape releases.
 

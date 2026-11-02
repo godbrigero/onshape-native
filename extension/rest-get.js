@@ -4,6 +4,8 @@ export async function restGet(job) {
   const url = new URL(job.path, 'https://cad.onshape.com');
   const decoded = decodeURIComponent(decodeURIComponent(job.path));
   if (url.origin !== 'https://cad.onshape.com' || !/^\/api\/(?:v\d+\/)?[a-zA-Z]/.test(job.path) || /\.\.|[\\?#\x00]/.test(decoded) || /\/(clientinfo|oauth|apikeys)(\/|$)/i.test(decoded)) throw new Error('Invalid API path.');
+  if (job.ui_export_only && !/^\/api\/(?:documents\/d\/[a-f0-9]{24}\/foreigndata\/[^/]+|notifications|elements\/translatorFormats)$/.test(job.path))
+    throw new Error('UI exports cannot follow a public API path.');
   for (const [key,value] of Object.entries(job.query || {})) {
     if (value == null) continue;
     for (const v of Array.isArray(value) ? value : [value]) url.searchParams.append(key,String(v));
@@ -33,12 +35,12 @@ export async function restGet(job) {
   if (response.status>=300 && response.status<400 && response.status!==304) return {status:response.status,download_redirect:response.headers.get('location')};
   const response_headers=Object.fromEntries(['etag','content-disposition','content-range','retry-after','x-ratelimit-remaining'].filter(k=>response.headers.has(k)).map(k=>[k,response.headers.get(k)]));
   const reader=response.body?.getReader();const chunks=[];let length=0;
-  if (reader) while(true){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>64*1024*1024){await reader.cancel();throw new Error('Response exceeds 64 MiB.');}chunks.push(value);}
+  if (reader) while(true){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>256*1024*1024){await reader.cancel();throw new Error('Response exceeds 256 MiB; narrow the query.');}chunks.push(value);}
   const bytes=new Uint8Array(length);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
   const contentType=response.headers.get('content-type') || '';
   if (response.status===304) return {status:304,body:null,response_headers};
   if (!length) return {status:response.status,body:{},response_headers};
-  if (contentType.includes('json')) return {status:response.status,body:JSON.parse(new TextDecoder().decode(bytes)),response_headers};
+  if (contentType.includes('json') && !(job.binary_response && response.ok)) return {status:response.status,body:JSON.parse(new TextDecoder().decode(bytes)),response_headers};
   let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
   return {status:response.status,encoding:'base64',contentType,body:btoa(binary),response_headers};
 }

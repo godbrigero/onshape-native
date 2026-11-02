@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {tabContext} from '../extension/tab-context.js';
+import {tabContext, loadedSessionTab} from '../extension/tab-context.js';
+
+test('session POSTs skip discarded tabs without overriding explicit selection', () => {
+  const tabs = [{id: 1, discarded: true}, {id: 2, active: false}, {id: 3, active: true}];
+  assert.equal(loadedSessionTab(tabs).id, 3);
+  assert.equal(loadedSessionTab(tabs.slice(0, 2)).id, 2);
+  assert.equal(loadedSessionTab(tabs, 2).id, 2);
+  assert.throws(() => loadedSessionTab(tabs, 1), /loaded Onshape/);
+  assert.throws(() => loadedSessionTab(tabs, 99), /loaded Onshape/);
+  assert.throws(() => loadedSessionTab([]), /loaded Onshape/);
+});
 
 test('reports host-scoped tabs and last-focused normal window without selecting a tab', async () => {
   const browser = {

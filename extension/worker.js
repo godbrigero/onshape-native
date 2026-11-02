@@ -1,6 +1,7 @@
+import {viewerMesh} from "./viewer-mesh.js";
 import {pageCommand} from "./page-adapter.js";
 import {restGet} from "./rest-get.js";
-import {tabContext} from "./tab-context.js";
+import {tabContext, loadedSessionTab} from "./tab-context.js";
 import {displayCommand} from "./display-adapter.js";
 import {createEditorTabs, matchesEditor, editorUrl} from "./editor-tabs.js";
 import {BRIDGE_TOKEN} from "./local-config.js";
@@ -22,9 +23,7 @@ async function resolveTab(job) {
     if (selected) return selected;
     throw new Error(matches.length ? "Multiple matching tabs; provide tab_id from bridge_status." : "Open the exact target workspace/element in Comet.");
   }
-  const selected = job.tab_id ? tabs.find(t => t.id === job.tab_id) : tabs.find(t => t.active) || tabs[0];
-  if (!selected) throw new Error("Open an Onshape tab in Comet.");
-  return selected;
+  return loadedSessionTab(tabs, job.tab_id);
 }
 
 async function execute(job) {
@@ -36,9 +35,25 @@ async function execute(job) {
   }
   const tab = await resolveTab(job);
   const results = await chrome.scripting.executeScript({target: {tabId: tab.id}, world: "MAIN",
-    func: job.kind === "display" ? displayCommand : pageCommand, args: [job]});
+    func: job.kind === "viewer_mesh" ? viewerMesh : job.kind === "display" ? displayCommand : pageCommand, args: [{...job, chunk_response:true}]});
   if (results.length !== 1 || results[0].result === undefined) throw new Error("Page command failed or tab navigated; inspect state before retrying.");
-  return {...results[0].result, tab_id:tab.id};
+  let result = results[0].result;
+  if (result.response_transfer) {
+    if (!Number.isSafeInteger(result.length) || result.length < 0 || result.length > 512 * 1024 * 1024)
+      throw new Error('Invalid response transfer size.');
+    const chunks = []; let offset = 0;
+    while (offset < result.length) {
+      const reply = await chrome.scripting.executeScript({target:{tabId:tab.id}, world:'MAIN',
+        func:pageCommand, args:[{kind:'response_chunk', transfer_id:result.response_transfer, offset}]});
+      const part = reply[0]?.result;
+      if (!part || typeof part.chunk !== 'string' || !part.chunk.length || part.chunk.length > 512 * 1024 || offset + part.chunk.length > result.length)
+        throw new Error('Response transfer interrupted; no request was replayed.');
+      chunks.push(part.chunk); offset += part.chunk.length;
+      if (part.done !== (offset === result.length)) throw new Error('Response transfer length mismatch.');
+    }
+    result = JSON.parse(chunks.join(''));
+  }
+  return {...result, tab_id:tab.id};
 }
 
 const connection = createConnection({browser: chrome, token: BRIDGE_TOKEN, execute});

@@ -1,4 +1,12 @@
 import {matchesEditor} from './editor-tabs.js';
+// A discarded page cannot host a MAIN-world POST. Do not select or wake it
+// merely because it happens to be first in chrome.tabs.query's ordering.
+export function loadedSessionTab(tabs, tabId) {
+  const selected = tabId != null ? tabs.find(t => t.id === tabId)
+    : tabs.find(t => t.active && !t.discarded) || tabs.find(t => !t.discarded);
+  if (!selected || selected.discarded) throw new Error('Open a loaded Onshape tab in Comet.');
+  return selected;
+}
 // Report only Onshape tabs; no global tabs permission or other-site URL access.
 export async function tabContext(browser) {
   const tabs = await browser.tabs.query({url: "https://cad.onshape.com/*"});

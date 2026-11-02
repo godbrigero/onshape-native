@@ -5,6 +5,17 @@ import {pageCommand} from '../extension/page-adapter.js';
 
 const target = {did:'a'.repeat(24),wid:'b'.repeat(24),eid:'c'.repeat(24)};
 const micro = 'd'.repeat(24);
+test('UI export jobs refuse public API paths in both browser transports', async () => {
+  const {restGet} = await import('../extension/rest-get.js');
+  setup();
+  const previous = globalThis.fetch;
+  globalThis.fetch = () => { throw new Error('Must not send a public request'); };
+  try {
+    const path = `/api/v17/partstudios/d/${target.did}/w/${target.wid}/e/${target.eid}/stl`;
+    await assert.rejects(restGet({path, method:'GET', ui_export_only:true}), /public API/);
+    assert.match((await pageCommand({kind:'rest', path, method:'POST', ui_export_only:true})).error, /public API/);
+  } finally { globalThis.fetch = previous; }
+});
 class Folder {
   constructor(){this.elementId='';this.messageId='';this.folderName='';this.begin=null;this.end=null;this.editDescription='';}
   getMessageName(){return 'partstudiofolders.GBTUiCreateFolder';}
@@ -88,6 +99,23 @@ test('extension GET observes only its own redirect Location and removes the list
   assert.equal(result.download_redirect,'https://sample.s3.amazonaws.com/sample');assert.ok(removed);assert.ok(!JSON.stringify(result).includes('must-not-escape'));
 });
 
+test('UI export responses preserve JSON file bytes and HTTP error objects', async()=>{
+  const {restGet}=await import('../extension/rest-get.js');
+  setup();globalThis.document={cookie:'XSRF-TOKEN=test-cookie'};
+  globalThis.chrome={runtime:{id:'a'.repeat(32)}};
+  const source='{\n  "asset": {"version": "2.0"}\n}\n';
+  for(const run of [restGet,pageCommand]) {
+    globalThis.fetch=async()=>new Response(source,{headers:{'content-type':'model/gltf+json'}});
+    const result=await run({kind:'rest',method:'GET',path:'/api/documents/d/sample/foreigndata/file',binary_response:true});
+    assert.equal(result.encoding,'base64');
+    assert.equal(Buffer.from(result.body,'base64').toString(),source);
+    assert.equal(result.contentType,'model/gltf+json');
+    globalThis.fetch=async()=>new Response('{"message":"Denied"}',{status:403,headers:{'content-type':'application/json'}});
+    const denied=await run({kind:'rest',method:'POST',path:'/api/documents/d/sample/exportinternal',binary_response:true});
+    assert.equal(denied.status,403);assert.deepEqual(denied.body,{message:'Denied'});
+  }
+});
+
 test('current captured frontend profile resolves state', async()=>{
   setup(undefined,true);assert.equal((await pageCommand({kind:'state',target})).microversion,micro);
 });
@@ -127,4 +155,52 @@ test('editor health reports connection and transient work without serializing mo
   delete controller.connection;
   assert.equal((await pageCommand({kind: 'editor_health', target})).connected, null);
   assert.equal(sent.length, 0);
+});
+
+
+test('multipart chunks are pinned, bounded and submitted exactly once as a browser Blob', async()=>{
+  setup(); globalThis.document={cookie:'XSRF-TOKEN=fixture'};
+  const previous=globalThis.fetch; let sent=0;
+  const job={kind:'rest',method:'POST',path:'/api/v17/translations/d/fixture/w/fixture',
+    content_type:'multipart/form-data; boundary=synthetic',upload_id:'a'.repeat(32)};
+  globalThis.fetch=async(url,options)=>{
+    sent++; assert.ok(options.body instanceof Blob); assert.equal(await options.body.text(),'abcdef');
+    assert.equal(options.credentials,'same-origin'); assert.equal(options.headers['X-XSRF-TOKEN'],'fixture');
+    return new Response('{}',{headers:{'content-type':'application/json'}});
+  };
+  try {
+    assert.equal((await pageCommand({...job,upload_phase:'start'})).status,200);
+    assert.match((await pageCommand({...job,path:'/api/v17/other',upload_phase:'chunk',body_base64:btoa('bad')})).error,/context changed/);
+    for (const text of ['abc','def']) assert.equal((await pageCommand({...job,upload_phase:'chunk',body_base64:btoa(text)})).status,200);
+    assert.match((await pageCommand({...job,upload_phase:'finish',upload_size:5})).error,/size mismatch/);
+    assert.equal(sent,0);
+    assert.equal((await pageCommand({...job,upload_phase:'finish',upload_size:6})).status,200);
+    assert.match((await pageCommand({...job,upload_phase:'finish',upload_size:6})).error,/context changed/);
+    assert.equal(sent,1);
+  } finally {globalThis.fetch=previous;}
+});
+
+test('large POST response drains in bounded page chunks without another HTTP request', async()=>{
+  setup(); globalThis.document={cookie:''};
+  let calls=0;
+  const body={value:'x'.repeat(65*1024*1024)};
+  globalThis.fetch=async()=>{calls++;return new Response(JSON.stringify(body),{headers:{'content-type':'application/json'}});};
+  const result=await pageCommand({kind:'rest',path:'/api/v17/example',method:'POST',body:{},chunk_response:true});
+  assert(result.response_transfer);
+  let offset=0; const chunks=[];
+  while(offset < result.length){
+    const part=await pageCommand({kind:'response_chunk',transfer_id:result.response_transfer,offset});
+    assert(part.chunk.length <= 512*1024);chunks.push(part.chunk);offset+=part.chunk.length;
+    assert.equal(part.done,offset===result.length);
+  }
+  assert.deepEqual(JSON.parse(chunks.join('')).body,body);assert.equal(calls,1);
+  assert.match((await pageCommand({kind:'response_chunk',transfer_id:result.response_transfer,offset:0})).error,/expired/);
+});
+
+test('extension GET accepts inspection responses over the old 64 MiB boundary', async()=>{
+  const {restGet}=await import('../extension/rest-get.js');
+  const body={value:'x'.repeat(65*1024*1024)};
+  globalThis.chrome={runtime:{id:'a'.repeat(32)}};
+  globalThis.fetch=async()=>new Response(JSON.stringify(body),{headers:{'content-type':'application/json'}});
+  assert.deepEqual((await restGet({path:'/api/v17/example'})).body,body);
 });

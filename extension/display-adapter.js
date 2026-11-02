@@ -34,7 +34,7 @@ export async function displayCommand(job) {
     }
     profile = candidate; classes = types; controllerType = accessor; break;
   }
-  if (!profile) throw new Error(`Unsupported Onshape frontend build [runtime-bootstrap: ${failures.join(", ")}]. Re-capture DevTools evidence.`);
+  if (!profile) throw new Error(`Unsupported Onshape frontend build [runtime-bootstrap: ${failures.join(", ")}]. Native editor unavailable for this build. Use schema-discovered browser-session REST for standard features and material metadata; do not retry native initialization. Re-capture DevTools evidence to add a verified profile.`);
     const types = classes, controller = controllerType.getOpenDocumentController();
     if (controller?.getActiveElementTabId() !== target.eid) throw new Error('Active editor differs from target.');
     const model = controller.documentModel.get('activeElement');

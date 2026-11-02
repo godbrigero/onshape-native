@@ -35,6 +35,7 @@ ALIASES = {
     "height": "extrude depth length", "taller": "extrude depth length", "change": "edit modify",
 }
 HINTS = {
+    "viewer_mesh": "download individual part mesh OBJ loaded viewer render buffers tessellation without export translation rate limit",
     "open_document": "shadowopen shadow open hidden minimized minimal compact background browser editor window tab lifecycle",
     "editor_tab": "refresh reload stale discarded disconnected browser tab close finish cleanup shadow editor status ready",
     "feature_studio": "FeatureScript code edit source local fs file patch update Feature Studio script specifications",
@@ -51,6 +52,8 @@ HINTS = {
     "getDocumentHistory": "document tab edit history microversions changes timeline",
     "copyElementFromSourceDocument": "duplicate copy part studio assembly tab",
     "updateWVEMetadata": "rename tab part studio assembly element name properties",
+    "updateWVEPMetadata": "assign part material density mass weight properties browser REST unsupported native editor",
+    "getWMVEPMetadata": "read verify part material density properties",
     "GBTUiEditElementGroups": "create rename delete unpack move document tab folders hierarchy",
     "GBTUiCreateFolder": "create feature sidebar folder group contiguous feature range",
     "GBTUiDeleteFolder": "delete unpack feature sidebar folder keep contents",

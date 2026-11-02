@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import hashlib
 import re
 import secrets
 import socket
@@ -32,7 +33,7 @@ def validate_job(job):
     if not isinstance(job, dict):
         raise BridgeError("Expected a JSON object.")
     kind = job.get("kind")
-    if not isinstance(kind, str) or kind not in {"rest", "native", "state", "schema", "tabs", "open", "editor_tab", "ui_inspect", "ui_action", "display"}:
+    if not isinstance(kind, str) or kind not in {"rest", "native", "state", "schema", "tabs", "open", "editor_tab", "ui_inspect", "ui_action", "display", "viewer_mesh"}:
         raise BridgeError("Unknown command kind.")
     if kind == "rest":
         path = job.get("path", "")
@@ -55,7 +56,29 @@ def validate_job(job):
             raise BridgeError("Only If-None-Match and Range request headers are accepted.")
         if not isinstance(job.get("query", {}), dict):
             raise BridgeError("Query must be an object.")
-    if kind in {"native", "state", "schema", "open", "editor_tab", "ui_inspect", "ui_action", "display"}:
+        if job.get("upload_phase"):
+            if (job["method"] == "GET" or job["upload_phase"] not in {"start", "chunk", "finish", "abort"}
+                    or not re.fullmatch(r"[a-f0-9]{32}", str(job.get("upload_id", "")))):
+                raise BridgeError("Invalid upload transfer.")
+            if job["upload_phase"] == "chunk":
+                try:
+                    data = base64.b64decode(job.get("body_base64", ""), validate=True)
+                except (ValueError, TypeError):
+                    raise BridgeError("Invalid upload chunk.") from None
+                if len(data) > 1024 * 1024:
+                    raise BridgeError("Upload chunk exceeds 1 MiB.")
+        if job.get("ui_export_only"):
+            from .ui_exports import allowed_internal
+            if not allowed_internal(job["method"], path):
+                raise BridgeError("UI exports cannot call public API endpoints, including through redirects.")
+    if kind == "viewer_mesh":
+        args = job.get("args", {})
+        if not isinstance(args, dict) or args.get("action") not in {"list", "read"}:
+            raise BridgeError("Viewer mesh requires list or read.")
+        if args["action"] == "read" and any(not isinstance(args.get(k), str) for k in
+                ("expected_microversion", "full_element_id", "occurrence_path", "body_id")):
+            raise BridgeError("Viewer mesh read requires exact part reference and revision.")
+    if kind in {"native", "state", "schema", "open", "editor_tab", "ui_inspect", "ui_action", "display", "viewer_mesh"}:
         target = job.get("target", {})
         if not isinstance(target, dict) or set(target) != {"did", "wid", "eid"} or any(not isinstance(x, str) or not re.fullmatch(r"[a-f0-9]{24}", x) for x in target.values()):
             raise BridgeError("Native commands require exact did, wid, eid target IDs.")
@@ -114,6 +137,7 @@ class Broker:
         self.extension = None
         self.extension_info = None
         self.pending = {}
+        self.result_chunks = {}
         self.send_lock = asyncio.Lock()
         self.command_lock = asyncio.Lock()
 
@@ -127,6 +151,12 @@ class Broker:
             if job.get("kind") == "display" and "display_v1" not in (self.extension_info or {}).get("capabilities", []):
                 raise BridgeError("Loaded extension lacks display_v1. Update/reload version 0.4.0; check bridge_status.")
             capabilities = (self.extension_info or {}).get("capabilities", [])
+            if job.get("kind") == "viewer_mesh" and "viewer_mesh_v1" not in capabilities:
+                raise BridgeError("Reload the updated extension: viewer_mesh_v1 is required.")
+            if job.get("upload_phase") and "chunked_upload_v1" not in capabilities:
+                raise BridgeError("Reload the updated extension: chunked_upload_v1 is required for file imports.")
+            if job.get("ui_export_only") and "ui_exports_v1" not in capabilities:
+                raise BridgeError("Reload the updated extension: ui_exports_v1 is required for UI-backed downloads.")
             if (job.get("kind") == "editor_tab" or (job.get("kind") == "open" and any(
                     key in job for key in ("mode", "close_after_work", "reuse", "refresh", "wait_seconds", "tab_id")))) and "editor_tabs_v1" not in capabilities:
                 raise BridgeError("Reload the updated Onshape Native extension: editor_tabs_v1 is required for shadow opening and tab lifecycle controls.")
@@ -145,6 +175,7 @@ class Broker:
                 raise BridgeError("Command outcome unknown. Inspect Onshape before retrying; no automatic replay.") from None
             finally:
                 self.pending.pop(command_id, None)
+                self.result_chunks.pop(command_id, None)
         if job.get("kind") == "rest" and job.get("method") == "GET" and isinstance(result, dict) and result.get("download_redirect"):
             if redirects >= 5:
                 raise BridgeError("Too many download redirects.")
@@ -165,8 +196,8 @@ class Broker:
                         raw = bytearray()
                         async for chunk in response.aiter_bytes():
                             raw.extend(chunk)
-                            if len(raw) > 64 * 1024 * 1024:
-                                raise BridgeError("Export exceeds 64 MiB.")
+                            if len(raw) > 256 * 1024 * 1024:
+                                raise BridgeError("Export exceeds 256 MiB; use Range requests.")
                         return {"status": response.status_code, "encoding": "base64", "body": base64.b64encode(raw).decode(),
                                 "contentType": response.headers.get("content-type", "application/octet-stream"),
                                 "response_headers": {k:v for k,v in response.headers.items() if k in {"etag", "content-disposition", "content-range"}}}
@@ -191,7 +222,7 @@ class Broker:
             capabilities = hello.get("capabilities", [])
             self.extension_info = {"version": version if isinstance(version, str) and len(version) < 50 else "unknown",
                                    "capabilities": [c for c in capabilities if isinstance(c, str) and len(c)<80][:30] if isinstance(capabilities, list) else []}
-            await ws.send_json({"type": "ready", "protocol": 1})
+            await ws.send_json({"type": "ready", "protocol": 1, "capabilities": ["chunked_response_v1"]})
             while True:
                 raw = await ws.receive_text()
                 if len(raw.encode()) > MAX_BODY:
@@ -203,6 +234,31 @@ class Broker:
                 if message.get("type") == "ping":
                     async with self.send_lock:
                         await ws.send_json({"type": "pong"})
+                elif message.get("type") == "result_chunk":
+                    command_id = message.get("id")
+                    future = self.pending.get(command_id)
+                    if future and not future.done():
+                        entry = self.result_chunks.setdefault(command_id, {"chunks": [], "offset": 0, "bytes": 0})
+                        chunk = message.get("chunk")
+                        if (not isinstance(chunk, str) or not chunk or len(chunk) > 512 * 1024
+                                or message.get("offset") != entry["offset"]):
+                            future.set_exception(BridgeError("Invalid response chunk; no request replayed."))
+                            continue
+                        entry["bytes"] += len(chunk.encode("utf-8", errors="surrogatepass"))
+                        if entry["bytes"] > 512 * 1024 * 1024:
+                            future.set_exception(BridgeError("Response transfer exceeds 512 MiB; narrow the query."))
+                            continue
+                        entry["chunks"].append(chunk)
+                        # JavaScript string offsets count UTF-16 code units.
+                        entry["offset"] += len(chunk.encode("utf-16-le", errors="surrogatepass")) // 2
+                        if message.get("done") is True:
+                            try:
+                                raw_result = "".join(entry["chunks"])
+                                raw_result = raw_result.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")
+                                future.set_result(json.loads(raw_result))
+                            except (ValueError, UnicodeError):
+                                future.set_exception(BridgeError("Invalid completed response; no request replayed."))
+                            self.result_chunks.pop(command_id, None)
                 elif message.get("type") == "result":
                     future = self.pending.get(message.get("id"))
                     if future and not future.done():
@@ -213,6 +269,7 @@ class Broker:
             if self.extension is ws:
                 self.extension = None
                 self.extension_info = None
+                self.result_chunks.clear()
                 for future in self.pending.values():
                     if not future.done():
                         future.set_exception(BridgeError("Extension disconnected during command; outcome unknown. Inspect before retrying."))
@@ -221,6 +278,9 @@ class Broker:
 def create_app(config=None):
     config = config or load_config()
     broker = Broker(config)
+    from .config import runtime_dir
+    from .ui_exports import UIExports, ExportError
+    exports = UIExports(broker.dispatch, runtime_dir() / "ui-exports")
 
     async def auth(request):
         expected_host = f"127.0.0.1:{config['port']}"
@@ -243,7 +303,32 @@ def create_app(config=None):
         if denied is not None:
             return denied
         return JSONResponse({"protocol": 1, "extension_connected": broker.extension is not None,
-                             "extension": broker.extension_info, "pending": len(broker.pending)})
+                             "extension": broker.extension_info, "pending": len(broker.pending),
+                             "capabilities": ["ui_exports_v1", "chunked_upload_v1", "chunked_response_v1", "artifact_download_v1", "viewer_mesh_v1"]})
+
+    async def artifact_download(request):
+        denied = await auth(request)
+        if denied is not None:
+            return denied
+        handle = request.path_params["handle"]
+        if not re.fullmatch(r"[a-f0-9]{64}\.(?:json|obj)", handle):
+            return JSONResponse({"error": "Expected an exact JSON or OBJ artifact ID."}, 400)
+        root = (runtime_dir() / "artifacts").resolve()
+        path = root / handle
+        if path.resolve().parent != root:
+            return JSONResponse({"error": "Artifact path refused."}, 400)
+        try:
+            raw = await asyncio.to_thread(path.read_bytes)
+        except FileNotFoundError:
+            return JSONResponse({"error": "Artifact missing; inspect the model again."}, 404)
+        if hashlib.sha256(raw).hexdigest() != handle.split(".")[0]:
+            return JSONResponse({"error": "Artifact checksum mismatch."}, 409)
+        # Same cached response as artifact_page, without granting filesystem
+        # access or repeating any Onshape operation. There is no listing route.
+        headers = {"Cache-Control": "no-store"}
+        if path.suffix == ".obj":
+            headers["Content-Disposition"] = f'attachment; filename="{handle}"'
+        return Response(raw, media_type="model/obj" if path.suffix == ".obj" else "application/json", headers=headers)
 
     async def command(request):
         denied = await auth(request)
@@ -265,8 +350,8 @@ def create_app(config=None):
         from .client import OnshapeError
         import inspect
         from pydantic import validate_call
-        names = {"artifact_page", "resolve_target", "search_commands", "browse_commands", "document_tree", "element_tree", "document_history", "document_edit", "sidebar_edit",
-                 "display_state", "set_visibility", "mate_animation", "view_control", "capture_viewport", "assembly_transform", "native_measure", "assembly_feature", "feature_studio", "open_document", "editor_tab"}
+        names = {"api_catalog", "artifact_page", "resolve_target", "search_commands", "browse_commands", "document_tree", "element_tree", "document_history", "document_edit", "sidebar_edit",
+                 "display_state", "set_visibility", "mate_animation", "view_control", "capture_viewport", "assembly_transform", "native_measure", "assembly_feature", "feature_studio", "open_document", "editor_tab", "viewer_mesh"}
         name = request.path_params["tool"]
         if name not in names:
             return JSONResponse({"error": "Unknown local tool.", "tools": sorted(names)}, 404)
@@ -310,14 +395,43 @@ def create_app(config=None):
                     job["body"] = await read_body(request)
                     if job["body"] is None:
                         job["body_present"] = True
+                elif content_type.startswith("multipart/form-data;"):
+                    # Transfer bounded chunks; the browser makes one normal multipart
+                    # request from a Blob. No giant JSON/base64 body or write retries.
+                    job.update(content_type=content_type, upload_id=secrets.token_hex(16))
+                    started = await broker.dispatch({**job, "upload_phase": "start"})
+                    if started.get("error"):
+                        raise BridgeError(started["error"])
+                    job["tab_id"] = started["tab_id"]
+                    total = 0
+                    try:
+                        async for chunk in request.stream():
+                            for offset in range(0, len(chunk), 1024 * 1024):
+                                piece = chunk[offset:offset + 1024 * 1024]
+                                total += len(piece)
+                                if total > 1024 * 1024 * 1024:
+                                    raise BridgeError("Upload exceeds 1 GiB transfer limit.")
+                                received = await broker.dispatch({**job, "upload_phase": "chunk",
+                                    "body_base64": base64.b64encode(piece).decode()})
+                                if received.get("error"):
+                                    raise BridgeError(received["error"])
+                        result = await broker.dispatch({**job, "upload_phase": "finish", "upload_size": total}, timeout=300)
+                    except BaseException:
+                        # Discard local browser buffers, never replay a remote mutation.
+                        try:
+                            await broker.dispatch({**job, "upload_phase": "abort"})
+                        except BridgeError:
+                            pass
+                        raise
                 else:
                     raw = bytearray()
                     async for chunk in request.stream():
                         raw.extend(chunk)
                         if len(raw) > 64 * 1024 * 1024:
                             raise BridgeError("Upload exceeds 64 MiB.")
-                    job.update({"body_base64": base64.b64encode(raw).decode(), "content_type": content_type})
-            result = await broker.dispatch(job)
+                    job.update(body_base64=base64.b64encode(raw).decode(), content_type=content_type)
+            if request.method == "GET" or not content_type.startswith("multipart/form-data;"):
+                result = await broker.dispatch(job)
             if not isinstance(result, dict):
                 raise BridgeError("Page returned no structured result; outcome unknown. Inspect before retrying.")
             if result.get("error"):
@@ -333,11 +447,44 @@ def create_app(config=None):
         except (BridgeError, ValueError) as error:
             return JSONResponse({"error": str(error)}, 400)
 
-    app = Starlette(routes=[Route("/health", health), Route("/command", command, methods=["POST"]),
+    async def native_export(request):
+        denied = await auth(request)
+        if denied is not None:
+            return denied
+        try:
+            query = {}
+            for key, value in request.query_params.multi_items():
+                if key in query:
+                    query[key] = (query[key] if isinstance(query[key], list) else [query[key]]) + [value]
+                else:
+                    query[key] = value
+            raw_path = request.scope.get("raw_path", request.url.path.encode()).decode("ascii")
+            path = raw_path.removeprefix("/native")
+            body = await read_body(request) if request.method == "POST" else None
+            headers = {key: request.headers[key] for key in ("range", "if-none-match") if key in request.headers}
+            result = await exports.handle(request.method, path, query, body, headers)
+            status = result.get("status", 502)
+            headers = {k: v for k, v in result.get("response_headers", {}).items()
+                       if k.lower() in {"location", "content-disposition", "content-range", "etag", "retry-after", "x-ratelimit-remaining"}}
+            if status in {204, 304, 307}:
+                return Response(status_code=status, headers=headers)
+            if result.get("encoding") == "base64":
+                return Response(base64.b64decode(result["body"], validate=True), status_code=status,
+                                media_type=result.get("contentType", "application/octet-stream"), headers=headers)
+            return JSONResponse(result.get("body"), status, headers=headers)
+        except ExportError as error:
+            return JSONResponse({"message": str(error)}, error.status)
+        except (BridgeError, ValueError) as error:
+            return JSONResponse({"message": str(error)}, 502)
+
+    app = Starlette(routes=[Route("/health", health), Route("/artifacts/{handle}", artifact_download),
+                           Route("/command", command, methods=["POST"]),
                            Route("/local/{tool}", local_tool, methods=["POST"]),
                            WebSocketRoute("/extension", broker.websocket),
+                           Route("/native/api/{path:path}", native_export, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
                            Route("/api/{path:path}", rest, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])])
     app.state.broker = broker
+    app.state.ui_exports = exports
     return app
 
 
@@ -354,6 +501,9 @@ async def running_bridge():
     if response is not None:
         if response.status_code != 200 or response.json().get("protocol") != 1:
             raise BridgeError("Port is occupied by another service or a bridge with another token.")
+        required = {"ui_exports_v1", "chunked_upload_v1", "chunked_response_v1"}
+        if not required.issubset(response.json().get("capabilities", [])):
+            raise BridgeError("Installed companion is stale. Restart the companion from this checkout before using the new routes or response transport; do not replace pairing credentials.")
         yield
         return
     sock = socket.socket()

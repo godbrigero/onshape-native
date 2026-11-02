@@ -3,7 +3,26 @@
 export async function pageCommand(job) {
   "use strict";
   try {
-  const MAX = 64 * 1024 * 1024;
+  const MAX = 256 * 1024 * 1024;
+  // Large REST responses stay in this page until the worker drains small chunks.
+  const transferKey = Symbol.for('onshape-native.response');
+  if (job.kind === 'response_chunk') {
+    const entry = globalThis[transferKey];
+    if (!entry || entry.id !== job.transfer_id || entry.offset !== job.offset || Date.now() - entry.time > 60000)
+      throw new Error('Response transfer expired or out of sequence; no request was replayed.');
+    const chunk = entry.text.slice(entry.offset, entry.offset + 512 * 1024);
+    entry.offset += chunk.length; entry.time = Date.now();
+    const done = entry.offset === entry.text.length;
+    if (done) delete globalThis[transferKey];
+    return {chunk, done};
+  }
+  function restResult(result) {
+    const text = JSON.stringify(result);
+    if (text.length <= 512 * 1024 || !job.chunk_response) return result;
+    const id = crypto.randomUUID();
+    globalThis[transferKey] = {id, text, offset:0, time:Date.now()};
+    return {response_transfer:id, length:text.length};
+  }
   const target = job.target;
   if (location.origin !== "https://cad.onshape.com") throw new Error("Wrong origin.");
   if (target && location.pathname !== `/documents/${target.did}/w/${target.wid}/e/${target.eid}`) {
@@ -15,6 +34,8 @@ export async function pageCommand(job) {
     const decoded = decodeURIComponent(decodeURIComponent(job.path));
     if (!/^\/api\/(?:v\d+\/)?[a-zA-Z]/.test(job.path) || /\.\.|[\\?#\x00]/.test(decoded)) throw new Error("Invalid API path.");
     if (/\/(clientinfo|oauth|apikeys)(\/|$)/i.test(decoded) || (/\/users\/session\/?$/.test(decoded) && job.method !== "GET")) throw new Error("Authentication endpoint refused. Sign in through Onshape.");
+    if (job.ui_export_only && !(job.method === 'POST' && /^\/api\/documents\/d\/[a-f0-9]{24}\/[wv]\/[a-f0-9]{24}\/(?:translate|e\/[a-f0-9]{24}\/exportinternal)$/.test(job.path)))
+      throw new Error('UI exports cannot call a public API path.');
     const url = new URL(job.path, location.origin);
     for (const [key, value] of Object.entries(job.query || {})) {
       if (value == null) continue;
@@ -27,21 +48,46 @@ export async function pageCommand(job) {
       if (!["if-none-match","range"].includes(key.toLowerCase()) || /[\r\n]/.test(value)) throw new Error("Unsupported request header.");
       headers[key] = value;
     }
+    let uploadBody;
+    if (job.upload_phase) {
+      if (!/^[a-f0-9]{32}$/.test(job.upload_id || '') || job.method === 'GET' || typeof job.content_type !== 'string') throw new Error('Invalid multipart transfer.');
+      const key = Symbol.for('onshape-native.multipart');
+      const transfers = globalThis[key] ||= new Map();
+      for (const [id, entry] of transfers) if (Date.now() - entry.time > 300000) transfers.delete(id);
+      const signature = JSON.stringify([url.href, job.method, job.content_type]);
+      if (job.upload_phase === 'start') {
+        if (transfers.size || transfers.has(job.upload_id)) throw new Error('Another upload is pending.');
+        transfers.set(job.upload_id, {signature, chunks:[], size:0, time:Date.now()});
+        return {status:200, body:{ready:true}};
+      }
+      const entry = transfers.get(job.upload_id);
+      if (!entry || entry.signature !== signature) throw new Error('Upload context changed; do not replay.');
+      if (job.upload_phase === 'abort') { transfers.delete(job.upload_id); return {status:200, body:{discarded:true}}; }
+      if (job.upload_phase === 'chunk') {
+        const bytes = Uint8Array.from(atob(job.body_base64 || ''), c=>c.charCodeAt(0));
+        if (bytes.length > 1024*1024 || entry.size + bytes.length > 1024*1024*1024) throw new Error('Upload chunk/transfer limit exceeded.');
+        entry.chunks.push(bytes); entry.size += bytes.length; entry.time = Date.now();
+        return {status:200, body:{received:entry.size}};
+      }
+      if (job.upload_phase !== 'finish' || job.upload_size !== entry.size) throw new Error('Upload size mismatch.');
+      transfers.delete(job.upload_id); // Final submission is never replayable.
+      uploadBody = new Blob(entry.chunks, {type:job.content_type});
+    }
     // Onshape's browser requests use this same cookie/header pair. Token stays here.
     const csrf = document.cookie.split(";").map(x => x.trim()).find(x => x.startsWith("XSRF-TOKEN="));
     if (csrf && job.method !== "GET") headers["X-XSRF-TOKEN"] = decodeURIComponent(csrf.slice("XSRF-TOKEN=".length));
     const response = await fetch(url, {method: job.method, headers, credentials: "same-origin",
       // GET export redirects carry no XSRF header or cross-origin cookies.
-      redirect: job.method === "GET" ? "follow" : "error", signal: AbortSignal.timeout(45000),
-      body: job.method === "GET" ? undefined : job.body_base64 != null
+      redirect: job.method === "GET" ? "follow" : "error", signal: AbortSignal.timeout(uploadBody ? 300000 : 45000),
+      body: uploadBody || (job.method === "GET" ? undefined : job.body_base64 != null
         ? Uint8Array.from(atob(job.body_base64), c => c.charCodeAt(0))
-        : job.body == null && !job.body_present ? undefined : JSON.stringify(job.body)});
+        : job.body == null && !job.body_present ? undefined : JSON.stringify(job.body))});
     const reader = response.body?.getReader();
     const chunks = []; let length = 0;
     if (reader) while (true) {
       const {done, value} = await reader.read(); if (done) break;
       length += value.length;
-      if (length > MAX) { await reader.cancel(); throw new Error("Response exceeds 64 MiB; narrow the query."); }
+      if (length > MAX) { await reader.cancel(); throw new Error("Response exceeds 256 MiB; narrow the query."); }
       chunks.push(value);
     }
     const bytes = new Uint8Array(length); let offset = 0;
@@ -51,10 +97,10 @@ export async function pageCommand(job) {
       .filter(key=>response.headers.has(key)).map(key=>[key,response.headers.get(key)]));
     if (response.status === 304) return {status:304,body:null,response_headers};
     if (!length) return {status: response.status, body: {}, response_headers};
-    if (contentType.includes("json")) return {status: response.status, body: JSON.parse(new TextDecoder().decode(bytes)), response_headers};
+    if (contentType.includes("json") && !(job.binary_response && response.ok)) return restResult({status: response.status, body: JSON.parse(new TextDecoder().decode(bytes)), response_headers});
     let binary = "";
     for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-    return {status: response.status, encoding: "base64", contentType, body: btoa(binary), response_headers};
+    return restResult({status: response.status, encoding: "base64", contentType, body: btoa(binary), response_headers});
   }
 
   // Verified profiles: original 1.221 trace and assets captured 2026-10-20.
@@ -85,7 +131,7 @@ export async function pageCommand(job) {
     }
     profile = candidate; classes = types; controllerType = accessor; break;
   }
-  if (!profile) throw new Error(`Unsupported Onshape frontend build [runtime-bootstrap: ${failures.join(", ")}]. Re-capture DevTools evidence.`);
+  if (!profile) throw new Error(`Unsupported Onshape frontend build [runtime-bootstrap: ${failures.join(", ")}]. Native editor unavailable for this build. Use schema-discovered browser-session REST for standard features and material metadata; do not retry native initialization. Re-capture DevTools evidence to add a verified profile.`);
   const controller = controllerType.getOpenDocumentController();
   if (!controller || controller.getActiveElementTabId() !== target.eid) throw new Error("Target editor is not active or ready.");
   const documentModel = controller.documentModel;

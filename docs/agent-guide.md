@@ -266,6 +266,13 @@ status. Native envelopes remain `POST /command`; see README and the cube/torus
 handoff for those schemas. `/local` results are Python convenience results, not
 raw REST envelopes. Normal Onshape permissions and account capabilities apply.
 
+For export clients that must avoid the public export API, use the separate
+`/native/api/v17/...` interface documented in [UI exports](ui-exports.md).
+It maps supported download/translation paths to the internal UI export backend
+and rejects unsupported requests without public API fallback. STL, STEP and glTF
+were live-tested on 2026-10-30; see that document for exact coverage and remaining
+compatibility limits. The shared companion needs a restart to activate the new routes.
+
 
 ## Display, motion, camera and current viewport
 
@@ -273,3 +280,40 @@ Use `display_state`, `set_visibility`, `mate_animation`, `view_control` and
 `capture_viewport` for these workflows. All five have matching `/local/` HTTP
 routes. Read [display controls](display-controls.md) for exact argument formats,
 inherited references, batch verification and mandatory motion restoration.
+
+## R3 integration recovery
+
+Check `/health` before using a long-running companion. Its `capabilities` must
+include `ui_exports_v1`, `chunked_upload_v1`, and `chunked_response_v1`; the
+extension also advertises its capabilities separately. Restart a stale companion
+and reload the updated extension, preserving pairing. A new MCP process refuses
+to silently reuse a companion without these routes/transport capabilities.
+
+An unsupported frontend profile blocks native editor commands, not all browser
+REST operations. Discover `updateWVEPMetadata` for part material/property writes
+and `getWMVEPMetadata` for verification; inspect their schemas and the document's
+actual property IDs/allowed values. Do not invent material IDs or repeatedly
+initialize the unsupported native editor. Standard features use discovered REST
+schemas and fresh revision guards. Never remove a guard to work around a failed
+inspection. A new native frontend profile still needs captured runtime evidence.
+
+HTTP 429 tool errors preserve `retry_after`, `retry_after_seconds`, `reset_known`,
+and remaining quota when supplied. A missing or malformed Retry-After means an
+unknown reset, not a fifteen-minute cooldown. Stop the affected endpoint's
+requests; unrelated operations may still work. Neither inspection nor writes are
+automatically retried. Local artifact paging cannot shrink a remote response;
+use upstream part selection or bounded geometry queries for responses over the
+256 MiB byte / 512 MiB serialized transport limits.
+
+Import uncompressed STEP with its filename suffix and schema-correct native
+translation options. Translation DONE alone does not prove editable CAD:
+inspect resulting element types and native part counts. Export completion likewise
+does not prove valid faces or closed solids. Preserve separate body groups and
+exact coordinates when validating meshes; do not add export grouping options or
+repair geometry merely to force validation to pass. The R3 model-discovery,
+mesh-validation, viewer, and feature-allowlist implementations live outside this
+repository.
+
+For a render-mesh download from an already-loaded editor, use `viewer_mesh`
+(list then download one part) as described in [viewer meshes](viewer-mesh.md).
+This does not call the export service and does not yield exact CAD.

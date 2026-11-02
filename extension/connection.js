@@ -44,9 +44,9 @@ export function createConnection({browser, token, execute, Socket = WebSocket,
     current.onopen = () => {
       if (socket !== current) return;
       current.send(JSON.stringify({type: 'hello', token, version: browser.runtime.getManifest().version,
-        capabilities: ['tab_context_v1', 'assembly_sidebar_map_v1', 'display_v1', 'native_modeling_v1', 'element_revision_v1', 'editor_tabs_v1']}));
+        capabilities: ['tab_context_v1', 'assembly_sidebar_map_v1', 'display_v1', 'native_modeling_v1', 'element_revision_v1', 'editor_tabs_v1', 'ui_exports_v1', 'chunked_upload_v1', 'chunked_response_v1', 'viewer_mesh_v1']}));
     };
-    let lastPong = now();
+    let lastPong = now(), chunkedResponses = false;
     current.onmessage = async event => {
       if (socket !== current) return;
       let message;
@@ -54,6 +54,7 @@ export function createConnection({browser, token, execute, Socket = WebSocket,
       if (!message || typeof message !== 'object') return;
       if (message.type === 'ready') {
         if (connected) return;
+        chunkedResponses = message.capabilities?.includes('chunked_response_v1') === true;
         connected = true; error = ''; delay = 1000; lastPong = now(); badge('ON');
         timers.clearTimeout(deadline); deadline = null;
         // Traffic within Chrome's 30-second idle window keeps the worker alive.
@@ -74,15 +75,33 @@ export function createConnection({browser, token, execute, Socket = WebSocket,
         inFlight = true;
         try {
           result = await execute(message.job);
-          if (JSON.stringify(result).length > 96 * 1024 * 1024 - 1024)
+          if (JSON.stringify(result).length > 512 * 1024 * 1024)
             result = {error: 'Result too large; inspect state and narrow the query.'};
         } catch (failure) {
           result = {error: String(failure.message || 'Page execution failed').slice(0, 500)};
         } finally { inFlight = false; }
       }
       // A result belongs only to its original connection, even after reconnecting.
-      if (socket === current && current.readyState === Socket.OPEN)
-        current.send(JSON.stringify({type: 'result', id: message.id, result}));
+      if (socket === current && current.readyState === Socket.OPEN) {
+        const text = JSON.stringify(result);
+        if (text.length <= 512 * 1024) {
+          current.send(JSON.stringify({type:'result', id:message.id, result}));
+        } else if (!chunkedResponses) {
+          current.send(JSON.stringify({type:'result', id:message.id, result:{error:
+            'Installed companion lacks chunked_response_v1. Restart the updated companion; do not replay mutations.'}}));
+        } else {
+          for (let offset = 0; offset < text.length; offset += 512 * 1024) {
+            // Yield under backpressure rather than queueing the whole response.
+            while (current.bufferedAmount > 2 * 1024 * 1024) {
+              await new Promise(resolve => timers.setTimeout(resolve, 10));
+              if (socket !== current || current.readyState !== Socket.OPEN) return;
+            }
+            if (socket !== current || current.readyState !== Socket.OPEN) return;
+            current.send(JSON.stringify({type:'result_chunk', id:message.id, offset,
+              chunk:text.slice(offset, offset + 512 * 1024), done:offset + 512 * 1024 >= text.length}));
+          }
+        }
+      }
     };
     current.onclose = event => failed(current, event.code === 1008
       ? 'Bridge rejected pairing or another browser is connected. Check the installed extension and pairing.'

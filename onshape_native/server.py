@@ -5,9 +5,11 @@ import base64
 import io
 import math
 from contextlib import asynccontextmanager
-from typing import Literal, Any
+from typing import Literal, Any, Annotated
+from pydantic import Field
 from pathlib import Path
 import mimetypes
+from urllib.parse import unquote
 import httpx
 
 from mcp.server.fastmcp import FastMCP
@@ -21,12 +23,14 @@ from .structure_service import Structures
 from .client import OnshapeError
 from .geometry import SUMMARY_SCRIPT, measurement_script, topology_script
 from .service import Service
-from .store import compact
+from .store import compact, validate_paging
 from .responses import respond
 from .sidebar import prepare_plan, compare_baseline
 from .targeting import resolve_context
 
 service = None
+PageOffset = Annotated[int, Field(ge=0)]
+PageLimit = Annotated[int, Field(ge=1, le=100)]
 
 
 @asynccontextmanager
@@ -134,8 +138,9 @@ def api_catalog(search: str = "", schema: str = "", detail: Literal["summary", "
 
 @mcp.tool(structured_output=False, annotations=READ)
 async def api_read(operation: str, path: dict[str, str] | None = None,
-                   query: dict | None = None, pointer: str = "", offset: int = 0, limit: int = 20, detail: Literal["summary", "full"] = "summary") -> str:
+                   query: dict | None = None, pointer: str = "", offset: PageOffset = 0, limit: PageLimit = 20, detail: Literal["summary", "full"] = "summary") -> str:
     """Call a discovered GET operation (documents, assemblies, topology, exports). Return bounded data and an artifact containing the complete response. Oversized assembly reads expose counts and child pointers. artifact_page expands details without fetching again; detail=full selects the legacy envelope. Default root reads have a 2,500-character data budget; explicit pointer/detail=full uses the usual 7,000-character paging. Use API query filters before paging."""
+    validate_paging(offset, limit)
     s = svc()
     method, _ = s.catalog.resolve(operation, path or {}, query)
     if method != "GET":
@@ -144,7 +149,7 @@ async def api_read(operation: str, path: dict[str, str] | None = None,
 
 
 @mcp.tool(structured_output=False, annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
-def artifact_page(artifact: str, pointer: str = "", offset: int = 0, limit: int = 20) -> str:
+def artifact_page(artifact: str, pointer: str = "", offset: PageOffset = 0, limit: PageLimit = 20) -> str:
     """Universal expansion tool: read the complete original result behind any summary/artifact/snapshot. Use RFC 6901 pointer and next_offset to page large reports; child pointers identify oversized values. Zero Onshape API calls. An artifact is historical data, not necessarily current state."""
     s = svc()
     return compact(s.store.page(s.store.read(artifact), pointer, offset, limit))
@@ -339,7 +344,7 @@ async def native_write(url: str, command: str, body: dict, expected_microversion
 @mcp.tool(structured_output=False, annotations=WRITE)
 async def api_upload(operation: str, files: list[dict], path: dict[str, str] | None = None,
                      query: dict | None = None, fields: dict | None = None) -> str:
-    """Execute a multipart API operation (imports, blob uploads, comment attachments, material-library uploads). files entries: {field,path,filename?,content_type?}; paths are local files. Schema-discover fields first. Up to 64 MiB total; no write retries."""
+    """Execute a multipart API operation (imports, blob uploads, comment attachments, material-library uploads). files entries: {field,path,filename?,content_type?}; paths are local files. Schema-discover fields first. Chunked browser transfer up to 1 GiB; upload uncompressed STEP, not a ZIP containing STEP. No write retries."""
     s = svc()
     schema = s.catalog.schema(operation)
     if "multipart/form-data" not in (schema.get("requestBody") or {}).get("content", {}):
@@ -347,22 +352,51 @@ async def api_upload(operation: str, files: list[dict], path: dict[str, str] | N
     method, endpoint = s.catalog.resolve(operation, path or {}, query)
     if not files or len(files) > 20:
         raise OnshapeError("Supply 1-20 files.")
-    entries, total = [], 0
-    for item in files:
-        file = Path(item["path"]).expanduser().resolve()
-        if not file.is_file():
-            raise OnshapeError("Upload source must be a local regular file.")
-        total += file.stat().st_size
-        if total > 64 * 1024 * 1024:
-            raise OnshapeError("Upload exceeds 64 MiB.")
-        entries.append((item["field"], (item.get("filename", file.name), file.read_bytes(),
-                        item.get("content_type") or mimetypes.guess_type(file.name)[0] or "application/octet-stream")))
-    # httpx supplies correct multipart boundaries and binary-safe encoding.
-    form = httpx.Request(method, "http://127.0.0.1/", data=fields or {}, files=entries)
-    raw = form.read()
-    response = await s.client.command({"kind": "rest", "method": method, "path": endpoint,
-        "query": query or {}, "content_type": form.headers["content-type"], "body_base64": base64.b64encode(raw).decode()})
-    return compact(s.store.response(response))
+    from contextlib import ExitStack
+    # httpx's multipart encoder reads files in bounded chunks. Stream those to
+    # the authenticated companion, which chunks them into the signed-in browser.
+    upload_fields = dict(fields or {})
+    with ExitStack() as stack:
+        entries, total = [], 0
+        for item in files:
+            file = Path(item["path"]).expanduser().resolve()
+            if not file.is_file():
+                raise OnshapeError("Upload source must be a local regular file.")
+            total += file.stat().st_size
+            if total > 1024 * 1024 * 1024:
+                raise OnshapeError("Upload exceeds 1 GiB transfer limit.")
+            filename = item.get("filename") or file.name
+            if operation == "createTranslation" and len(files) == 1:
+                # The translator uses encodedFilename to choose its reader. A
+                # label without the source suffix can otherwise become a BLOB.
+                suffix = Path(unquote(filename)).suffix or file.suffix
+                if not Path(unquote(filename)).suffix:
+                    filename += suffix
+                encoded = str(upload_fields.get("encodedFilename") or filename)
+                if not Path(unquote(encoded)).suffix:
+                    encoded += suffix
+                if not Path(unquote(encoded)).suffix:
+                    raise OnshapeError("Import filename needs a format extension; provide encodedFilename (for example .step).")
+                upload_fields["encodedFilename"] = encoded
+            entries.append((item["field"], (filename, stack.enter_context(file.open("rb")),
+                item.get("content_type") or mimetypes.guess_type(file.name)[0] or "application/octet-stream")))
+        form = httpx.Request(method, "http://127.0.0.1/", data=upload_fields, files=entries)
+        async def chunks():
+            for chunk in form.stream:
+                yield chunk
+        try:
+            response = await s.client.http.request(method, endpoint, params=query or {}, content=chunks(),
+                headers={"Content-Type":form.headers["content-type"]}, timeout=600)
+            result = response.json()
+        except (httpx.HTTPError, ValueError):
+            raise OnshapeError("Upload outcome unknown; inspect Onshape before another write.") from None
+        if response.is_error:
+            from .client import rate_metadata
+            rate = rate_metadata(dict(response.headers)) if response.status_code == 429 else None
+            detail = f" Rate limit: {compact(rate)}. Reset is unknown unless supplied; do not replay the upload." if rate else ""
+            raise OnshapeError(f"Upload HTTP {response.status_code}: {result}.{detail}",
+                               status=response.status_code, rate_limit=rate)
+        return compact(s.store.response({"status":response.status_code, "body":result}))
 
 
 @mcp.tool(structured_output=False, annotations=DISPLAY_WRITE)
@@ -535,6 +569,14 @@ async def feature_studio(url: str, action: Literal['read','edit','check'] = 'rea
     """Edit FeatureScript without full-source copy/paste. read returns a snapshot, source preview, and a private local .fs working copy. edit requires the snapshot and exactly one of patches [{old,new}] (each old must match once), full source, or an explicitly chosen absolute UTF-8 .fs source_path. preview=true returns a diff without writing. Checks current source, rejects concurrent changes, saves once through browser-session REST, reads it back, and checks exported feature specifications. check inspects saved specifications without writing. Complete compiler diagnostics and downstream Part Studio regeneration are not verified by this endpoint. Changes to files are uploaded only by an explicit edit call, never watched automatically."""
     from .feature_studio import FeatureStudio
     return compact(await FeatureStudio(svc()).run(url, action, snapshot, patches, source, source_path, preview))
+
+
+@mcp.tool(structured_output=False, annotations=READ)
+async def viewer_mesh(url: str, action: Literal['list', 'download'] = 'list', tab_id: int | None = None,
+                      snapshot: str = '', part_index: int = 0) -> str:
+    """List already-loaded viewer parts, then download one as OBJ using snapshot and part_index. Uses cached display tessellation, no export API or geometry requests. Requires a supported connected workspace viewer. Mesh is part-local in meters; provenance includes separate assembly transform, face/body IDs and display quality. Not STEP, exact CAD, or proof of a closed solid. Missing/unloaded/unsupported geometry fails without a partial file."""
+    from .viewer_mesh import run
+    return compact(await run(svc(), url, action, tab_id, snapshot, part_index))
 
 
 if __name__ == '__main__':

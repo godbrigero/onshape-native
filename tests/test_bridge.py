@@ -92,7 +92,7 @@ def test_websocket_requires_extension_origin_and_token():
             with client.websocket_connect("/extension", headers={"origin": "https://evil.example"}): pass
         with client.websocket_connect("/extension", headers={"origin": "chrome-extension://" + "a" * 32}) as ws:
             ws.send_json({"token": CONFIG["token"]})
-            assert ws.receive_json() == {"type": "ready", "protocol": 1}
+            assert ws.receive_json() == {"type": "ready", "protocol": 1, "capabilities": ["chunked_response_v1"]}
             assert client.get("/health", headers=AUTH).json()["extension_connected"] is True
             ws.send_json({"type": "ping"})
             assert ws.receive_json() == {"type": "pong"}
@@ -122,15 +122,16 @@ async def test_binary_upload_download_and_empty_success():
     import base64
     app = create_app(CONFIG)
     seen = []
-    async def dispatch(job):
+    async def dispatch(job, **kwargs):
         seen.append(job)
+        if job.get("upload_phase") in {"start", "chunk"}: return {"status":200,"body":{},"tab_id":123}
         if job["method"] == "DELETE": return {"status": 204, "body": {}}
         return {"status": 200, "encoding": "base64", "body": base64.b64encode(b"\x00\xffSTEP").decode(), "contentType": "application/octet-stream"}
     app.state.broker.dispatch = dispatch
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1:8766", headers=AUTH) as c:
         r = await c.post("/api/v17/blobelements", content=b"\x00\xffupload", headers={"Content-Type":"multipart/form-data; boundary=test"})
         assert r.content == b"\x00\xffSTEP"
-        assert base64.b64decode(seen[0]["body_base64"]) == b"\x00\xffupload"
+        assert b"".join(base64.b64decode(j["body_base64"]) for j in seen if j.get("upload_phase") == "chunk") == b"\x00\xffupload"
         assert seen[0]["content_type"] == "multipart/form-data; boundary=test"
         r = await c.delete("/api/v17/documents/test")
         assert r.status_code == 204 and not r.content
@@ -272,3 +273,24 @@ async def test_local_editor_tools_forward_controls_with_strict_types(monkeypatch
         assert result.status_code == 200 and seen[-1]['refresh'] == 'if_stale'
         for args in ({'url': url, 'tab_id': True}, {'url': url, 'tab_id': 7, 'wait_seconds': 31}):
             assert (await c.post('/local/editor_tab', json=args)).status_code == 400
+
+
+def test_chunked_response_reassembly_handles_unicode_and_rejects_wrong_offsets():
+    from concurrent.futures import ThreadPoolExecutor
+    with TestClient(create_app(CONFIG), base_url='http://127.0.0.1:8766') as client:
+        with client.websocket_connect('/extension', headers={'origin':'chrome-extension://' + 'a'*32}) as ws:
+            ws.send_json({'token':CONFIG['token']}); ws.receive_json()
+            with ThreadPoolExecutor() as pool:
+                request = pool.submit(client.post, '/command', headers=AUTH, json={'kind':'tabs'})
+                command = ws.receive_json()
+                # Split a supplementary Unicode character between UTF-16 units,
+                # as JavaScript slicing can do at a chunk boundary.
+                first = '{"body":"\ud83c'
+                ws.send_text(json.dumps({'type':'result_chunk','id':command['id'],'offset':0,'chunk':first,'done':False}))
+                ws.send_text(json.dumps({'type':'result_chunk','id':command['id'],'offset':len(first),'chunk':'\udf0d"}','done':True}))
+                assert request.result(timeout=5).json() == {'body':'🌍'}
+                request = pool.submit(client.post, '/command', headers=AUTH, json={'kind':'tabs'})
+                command = ws.receive_json()
+                ws.send_json({'type':'result_chunk','id':command['id'],'offset':9,'chunk':'{}','done':True})
+                assert 'Invalid response chunk' in request.result(timeout=5).json()['error']
+                assert not client.app.state.broker.result_chunks

@@ -11,6 +11,11 @@ def compact(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+def validate_paging(offset=0, limit=20):
+    if offset < 0 or not 1 <= limit <= 100:
+        raise OnshapeError("offset >= 0 and 1 <= limit <= 100 required.")
+
+
 class Store:
     def __init__(self, root: Path):
         self.root = root
@@ -35,8 +40,7 @@ class Store:
         return json.loads(path.read_text())
 
     def page(self, value, pointer="", offset=0, limit=20, max_chars=7000):
-        if offset < 0 or not 1 <= limit <= 100:
-            raise OnshapeError("offset >= 0 and 1 <= limit <= 100 required.")
+        validate_paging(offset, limit)
         if pointer and not pointer.startswith("/"):
             raise OnshapeError("Use an RFC 6901 JSON pointer starting with /.")
         try:
