@@ -71,7 +71,10 @@ The runtime serializer registry also supplies nested types needed by materials
 and assembly references. The catalog separates `client-schema`, `observed` and
 `replay_verified` evidence. Do not equate 484 entries with 484 verified commands.
 
-Native RPCs are tied to frontend build `1.221.89963.13d10d36cb23`. They use the
+Native RPC schema evidence was captured on build `1.221.89963.13d10d36cb23`.
+The adapters also support the source-verified `1.223.1793347967158` mapping
+([2026-11-07 evidence](evidence/frontend-2026-11-07.md)), while retaining both
+earlier profiles. This mapping update does not revalidate every RPC. They use the
 running serializer and connection, not replayed WebSocket byte packets. They may
 need an editor transaction, subscription or explicit null defaults. Frontend
 updates can require fresh Network research and adapter changes.

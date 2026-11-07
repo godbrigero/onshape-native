@@ -6,7 +6,7 @@ export async function displayCommand(job) {
     const path = `/documents/${target.did}/w/${target.wid}/e/${target.eid}`;
     if (location.origin !== 'https://cad.onshape.com' || location.pathname !== path || new URLSearchParams(location.search).has('configuration'))
       throw new Error('Display target navigated or is configured. Use the exact unconfigured workspace tab.');
-  // Verified profiles: original 1.221 trace and assets captured 2026-10-20.
+  // Verified profiles: 1.223.1793347967158 (2026-11-07), 2026-10-20, original 1.221.
   // Keep this bootstrap identical in both injected functions (no worker closures).
   let require;
   const chunks = globalThis.webpackChunkNewton;
@@ -16,6 +16,7 @@ export async function displayCommand(job) {
   if (chunks.at(-1)?.[0]?.[0] === marker) chunks.pop();
   if (typeof require !== "function") throw new Error("Onshape webpack runtime is not initialized; wait for the editor.");
   const profiles = [
+    {classes:58519, controller:94403, registry:17722, sidebar:62454},
     {classes:96402, controller:87539, registry:49857, sidebar:65443},
     {classes:27940, controller:3392, registry:45867, sidebar:64725}
   ];
@@ -24,17 +25,20 @@ export async function displayCommand(job) {
   for (const candidate of profiles) {
     // Never scan or execute arbitrary modules when a known profile fails.
     let types, accessor;
-    try { types = require(candidate.classes); accessor = require(candidate.controller)?.GI; }
-    catch { failures.push(`${candidate.controller}:module-unavailable`); continue; }
+    try { types = require(candidate.classes); }
+    catch { failures.push(`classes:${candidate.classes}:module-unavailable`); continue; }
     if (typeof types?.CJP !== "function" || typeof types?.D0n !== "function") {
       failures.push(`${candidate.classes}:message-classes-missing`); continue;
     }
+    try { accessor = require(candidate.controller)?.GI; }
+    catch { failures.push(`controller:${candidate.controller}:module-unavailable`); continue; }
     if (typeof accessor?.getOpenDocumentController !== "function") {
       failures.push(`${candidate.controller}:controller-accessor-missing`); continue;
     }
     profile = candidate; classes = types; controllerType = accessor; break;
   }
   if (!profile) throw new Error(`Unsupported Onshape frontend build [runtime-bootstrap: ${failures.join(", ")}]. Native editor unavailable for this build. Use schema-discovered browser-session REST for standard features and material metadata; do not retry native initialization. Re-capture DevTools evidence to add a verified profile.`);
+  // End verified runtime bootstrap.
     const types = classes, controller = controllerType.getOpenDocumentController();
     if (controller?.getActiveElementTabId() !== target.eid) throw new Error('Active editor differs from target.');
     const model = controller.documentModel.get('activeElement');
