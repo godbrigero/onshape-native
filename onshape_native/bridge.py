@@ -304,7 +304,7 @@ def create_app(config=None):
             return denied
         return JSONResponse({"protocol": 1, "extension_connected": broker.extension is not None,
                              "extension": broker.extension_info, "pending": len(broker.pending),
-                             "capabilities": ["ui_exports_v1", "chunked_upload_v1", "chunked_response_v1", "artifact_download_v1", "viewer_mesh_v1"]})
+                             "capabilities": ["ui_exports_v1", "chunked_upload_v1", "chunked_response_v1", "artifact_download_v1", "viewer_mesh_v1", "export_receipts_v1", "scoped_uploads_v1"]})
 
     async def artifact_download(request):
         denied = await auth(request)
@@ -462,7 +462,8 @@ def create_app(config=None):
             path = raw_path.removeprefix("/native")
             body = await read_body(request) if request.method == "POST" else None
             headers = {key: request.headers[key] for key in ("range", "if-none-match") if key in request.headers}
-            result = await exports.handle(request.method, path, query, body, headers)
+            result = await exports.handle(request.method, path, query, body, headers,
+                                          receipt_id=request.headers.get("x-onshape-native-receipt"))
             status = result.get("status", 502)
             headers = {k: v for k, v in result.get("response_headers", {}).items()
                        if k.lower() in {"location", "content-disposition", "content-range", "etag", "retry-after", "x-ratelimit-remaining"}}
@@ -473,9 +474,9 @@ def create_app(config=None):
                                 media_type=result.get("contentType", "application/octet-stream"), headers=headers)
             return JSONResponse(result.get("body"), status, headers=headers)
         except ExportError as error:
-            return JSONResponse({"message": str(error)}, error.status)
+            return JSONResponse({"message": str(error), **error.details}, error.status)
         except (BridgeError, ValueError) as error:
-            return JSONResponse({"message": str(error)}, 502)
+            return JSONResponse({"message": str(error), **getattr(error, "details", {})}, 502)
 
     app = Starlette(routes=[Route("/health", health), Route("/artifacts/{handle}", artifact_download),
                            Route("/command", command, methods=["POST"]),

@@ -6,6 +6,9 @@ See docs/ui-exports.md for source evidence and the deliberately explicit gaps.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+import logging
+import tempfile
 import base64
 import hashlib
 from html import unescape
@@ -37,9 +40,10 @@ def allowed_internal(method, path):
 
 
 class ExportError(Exception):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, details=None):
         super().__init__(message)
         self.status = status
+        self.details = details or {}
 
 
 def boolean(value):
@@ -84,16 +88,124 @@ class UIExports:
             raise ExportError("Unknown local translation ID; no public API fallback.", 404)
         return json.loads(path.read_text())
 
+    @staticmethod
+    def request_digest(request):
+        return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    def receipt_path(self, receipt_id):
+        if not isinstance(receipt_id, str) or not re.fullmatch(r"[a-f0-9]{32}", receipt_id):
+            raise ExportError("Invalid local export receipt ID.")
+        folder = self.root / "receipts"
+        path = folder / (receipt_id + ".json")
+        if folder.is_symlink() or folder.resolve().parent != self.root.resolve() or path.is_symlink():
+            raise ExportError("Export receipts must remain in their cache.", 502)
+        return path
+
+    def receipt(self, receipt_id):
+        path = self.receipt_path(receipt_id)
+        if not path.exists():
+            raise ExportError("No saved export receipt; absence does not prove that a submission was not sent. Do not replay it.", 404)
+        try:
+            value = json.loads(path.read_text())
+            if (not isinstance(value, dict) or value.get("receiptId") != receipt_id
+                    or not re.fullmatch(ID, value.get("job_id", ""))
+                    or self.request_digest(value.get("request")) != value.get("request_sha256")
+                    or (self.root / (value["job_id"] + ".json")).is_symlink()):
+                raise ValueError("Invalid receipt binding")
+            record = self.load(value["job_id"])
+            if (record.get("id") != value["job_id"] or record.get("clientReceiptId") != receipt_id
+                    or record.get("clientRequestSHA") != value["request_sha256"]):
+                raise ValueError("Job differs from its receipt")
+        except (ValueError, TypeError, OSError):
+            raise ExportError("Invalid saved export receipt; retain it for inspection.", 502) from None
+        return {"receiptId": receipt_id, "request": value["request"],
+                "request_sha256": value["request_sha256"], "translation": self.info(record)}
+
+    def save_receipt(self, receipt_id, request, record):
+        path = self.receipt_path(receipt_id)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        value = {"receiptId": receipt_id, "request": request, "request_sha256": self.request_digest(request),
+                 "job_id": record["id"]}
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(value, stream, allow_nan=False)
+            except Exception:
+                temporary.unlink(missing_ok=True)
+                raise
+        temporary.chmod(0o600)
+        temporary.replace(path)
+
+    def backoff_path(self, method, path):
+        folder = self.root / "upstream-backoffs"
+        if folder.is_symlink() or folder.resolve().parent != self.root.resolve():
+            raise ExportError("Export pacing evidence must remain in its cache; no request sent.", 502)
+        key = hashlib.sha256(json.dumps([method, path]).encode()).hexdigest()
+        file = folder / (key + ".json")
+        if file.is_symlink():
+            raise ExportError("Export pacing evidence must not be a symlink; no request sent.", 502)
+        return file
+
+    def check_backoff(self, method, path):
+        file = self.backoff_path(method, path)
+        if not file.exists():
+            return
+        try:
+            value = json.loads(file.read_text())
+            if (not isinstance(value, dict) or value.get("schema") != "onshape/ui-resource-backoff@1"
+                    or value.get("method") != method or value.get("resource") != path or value.get("http_status") != 429):
+                raise ValueError("Resource differs from observed operation")
+            raw = value.get("resume_at")
+            if raw is not None:
+                resume = datetime.fromisoformat(raw)
+                if resume.tzinfo is None:
+                    raise ValueError("Missing reset timezone")
+                if datetime.now(timezone.utc) >= resume:
+                    return
+        except (ValueError, TypeError, OSError):
+            raise ExportError("Invalid export pacing evidence; no request sent.", 502) from None
+        raise ExportError("Onshape UI operation remains held by its observed response; no upstream request sent.", 409,
+            {"code": "onshape_native_resource_backoff_active", "request_sent": False, "upstream_backoff": value})
+
+    def remember_backoff(self, method, path, result):
+        from .client import rate_metadata
+        evidence = {"schema": "onshape/ui-resource-backoff@1", "http_status": 429,
+                    **rate_metadata(result.get("response_headers") or {}, method=method, resource=path)}
+        file = self.backoff_path(method, path)
+        file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=file.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(evidence, stream, allow_nan=False)
+            except Exception:
+                temporary.unlink(missing_ok=True)
+                raise
+        temporary.chmod(0o600)
+        temporary.replace(file)
+        return evidence
+
     async def internal(self, method, path, *, body=None, query=None, binary=False, headers=None):
         if not allowed_internal(method, path):
             raise ExportError("Refused a non-UI export endpoint.", 502)
-        result = await self.dispatch({"kind": "rest", "method": method, "path": path,
-                                     "query": query or {}, "body": body,
-                                     "ui_export_only": True, "binary_response": binary,
-                                     "request_headers": headers or {}})
-        if not isinstance(result, dict) or result.get("error"):
-            raise ExportError("UI export transport failed; outcome may be unknown. Do not replay the creation request.", 502)
-        return result
+        # Compatibility paths can differ while the actual UI operation is the
+        # same. Serialize/preflight that operation, never a guessed account scope.
+        async with self.locks.setdefault("upstream:" + method + ":" + path, asyncio.Lock()):
+            self.check_backoff(method, path)
+            result = await self.dispatch({"kind": "rest", "method": method, "path": path,
+                                         "query": query or {}, "body": body,
+                                         "ui_export_only": True, "binary_response": binary,
+                                         "request_headers": headers or {}})
+            if not isinstance(result, dict) or result.get("error"):
+                raise ExportError("UI export transport failed; outcome may be unknown. Do not replay the creation request.", 502)
+            if result.get("status") == 429:
+                try:
+                    evidence = self.remember_backoff(method, path, result)
+                    result = {**result, "upstream_backoff": evidence}
+                except (OSError, ExportError):
+                    # Do not turn the actual upstream rejection into another
+                    # HTTP status if local evidence storage failed.
+                    logging.getLogger(__name__).exception("Unable to retain UI export pacing evidence")
+            return result
 
     async def download(self, did, file_id, headers=None):
         # Cache only complete successful files; conditional/range requests retain
@@ -118,9 +230,16 @@ class UIExports:
 
     @staticmethod
     def info(record):
-        return {key: record[key] for key in (
+        result = {key: record[key] for key in (
             "id", "requestState", "failureReason", "documentId", "requestElementId",
             "resultDocumentId", "resultExternalDataIds", "resultElementIds", "correlationId")}
+        if record.get("submissionOutcome"):
+            result["submissionOutcome"] = record["submissionOutcome"]
+        elif not record["submitted"] and record["requestState"] == "ACTIVE":
+            result["submissionOutcome"] = "unknown"
+        if record.get("rejection"):
+            result["rejection"] = record["rejection"]
+        return result
 
     def new_job(self, target, body):
         return {"id": secrets.token_hex(12), "requestState": "ACTIVE", "failureReason": "",
@@ -189,22 +308,63 @@ class UIExports:
         body.update(elementId=target["eid"], storeInDocument=False, triggerAutoDownload=True)
         return body
 
-    async def create(self, target, supplied):
+    async def create(self, target, supplied, *, receipt_id=None, receipt_request=None):
+        if receipt_id is not None:
+            path = self.receipt_path(receipt_id)
+            if not isinstance(receipt_request, dict):
+                raise ExportError("A local receipt must bind the exact export request.")
+            async with self.locks.setdefault("receipt:" + receipt_id, asyncio.Lock()):
+                if path.exists():
+                    prior = self.receipt(receipt_id)
+                    if prior["request_sha256"] != self.request_digest(receipt_request):
+                        raise ExportError("Local export receipt belongs to another request; no submission sent.", 409,
+                                          {"code": "onshape_native_receipt_conflict", "request_sent": False})
+                    return {"status": 200, "body": prior["translation"]}
+                return await self._create(target, supplied, receipt_id, receipt_request)
+        return await self._create(target, supplied)
+
+    async def _create(self, target, supplied, receipt_id=None, receipt_request=None):
         if target["ref"] == "m":
             raise ExportError("UI translations have no verified microversion mapping; the reference will not be changed to a workspace.", 501)
         body = self.translation_body(target, supplied)
+        upstream = f"/api/documents/d/{target['did']}/{target['ref']}/{target['rid']}/translate"
+        self.check_backoff("POST", upstream)
         record = self.new_job(target, body)
+        if receipt_id is not None:
+            record.update(clientReceiptId=receipt_id, clientRequestSHA=self.request_digest(receipt_request))
         body["connectionId"] = record["connectionId"]
         # Persist before submission. A restart must never replay a POST.
         self.save(record)
+        if receipt_id is not None:
+            self.save_receipt(receipt_id, receipt_request, record)
         try:
             result = await self.internal("POST", f"/api/documents/d/{target['did']}/{target['ref']}/{target['rid']}/translate", body=body)
-        except Exception:
-            record.update(requestState="FAILED", failureReason="Submission outcome unknown; do not automatically resubmit.")
+        except ExportError as error:
+            reason = ("Submission not sent: observed UI resource backoff." if error.details.get("request_sent") is False
+                      else "Submission outcome unknown; do not automatically resubmit.")
+            record.update(requestState="FAILED", failureReason=reason)
+            if error.details.get("request_sent") is False:
+                if error.details.get("code") == "onshape_native_resource_backoff_active":
+                    record["rejection"] = error.details["upstream_backoff"]
+            else:
+                record["submissionOutcome"] = "unknown"
+                error.details.update(translationId=record["id"], translation=self.info(record))
             self.save(record)
+            raise
+        except Exception as error:
+            record.update(requestState="FAILED", failureReason="Submission outcome unknown; do not automatically resubmit.",
+                          submissionOutcome="unknown")
+            self.save(record)
+            # Keep the existing exception type and no-replay behavior, while
+            # allowing callers to inspect this exact persistent receipt.
+            error.details = {**getattr(error, "details", {}), "translationId": record["id"], "translation": self.info(record)}
             raise
         if not 200 <= result.get("status", 0) < 300:
             record.update(requestState="FAILED", failureReason=f"UI translation returned HTTP {result.get('status')}.")
+            if result.get("status") in {400, 401, 403, 404, 405, 422, 429}:
+                record["rejection"] = result.get("upstream_backoff") or {"http_status": result["status"]}
+            else:
+                record["submissionOutcome"] = "unknown"
             self.save(record)
             return result
         record["submitted"] = True
@@ -214,13 +374,17 @@ class UIExports:
         self.save(record)
         return {"status": 200, "body": self.info(record)}
 
-    async def poll(self, tid):
+    async def poll(self, tid, *, inspect_unknown=False):
         async with self.locks.setdefault(tid, asyncio.Lock()):
             record = self.load(tid)
+            if inspect_unknown and not record["submitted"] and (record.get("submissionOutcome") == "unknown"
+                    or record["requestState"] == "ACTIVE"):
+                record.update(requestState="ACTIVE", submissionOutcome="unknown")
             if record["requestState"] != "ACTIVE":
                 return {"status": 200, "body": self.info(record)}
-            if not record["submitted"]:
-                record.update(requestState="FAILED", failureReason="Bridge stopped during submission; outcome unknown. Do not automatically resubmit.")
+            if not record["submitted"] and not inspect_unknown:
+                record.update(requestState="FAILED", submissionOutcome="unknown",
+                              failureReason="Bridge stopped during submission; outcome unknown. Do not automatically resubmit.")
             elif time.time() - record["lastPoll"] >= 5:
                 # Match our unique connection ID, never a filename or the user's
                 # shared editor connection. Do not delete unrelated notifications.
@@ -253,6 +417,8 @@ class UIExports:
                         break
                 if record["resultExternalDataIds"] and record["requestState"] != "FAILED":
                     record["requestState"] = "DONE"
+                    if record.get("submissionOutcome") == "unknown":
+                        record.update(submissionOutcome="confirmed", submitted=True, failureReason="")
                 record["lastPoll"] = time.time()
             self.save(record)
             return {"status": 200, "body": self.info(record)}
@@ -306,13 +472,23 @@ class UIExports:
             raise ExportError("UI STL export returned no file; no public API fallback was attempted.", 502)
         return result
 
-    async def handle(self, method, path, query, body, headers=None):
+    async def handle(self, method, path, query, body, headers=None, *, receipt_id=None):
+        receipt_request = {"method": method, "path": path, "body": body}
+        if receipt_id is not None and method != "POST":
+            raise ExportError("Local export receipt headers apply to POST exports only.")
         path = re.sub(r"^/api/(?:v\d+/)?", "", path)
         if method == "GET" and path == "translations/translationformats":
             return await self.internal("GET", "/api/elements/translatorFormats", query=query)
+        receipt_match = re.fullmatch(r"exportreceipts/([a-f0-9]{32})", path)
+        if method == "GET" and receipt_match:
+            if query:
+                raise ExportError("Unsupported receipt lookup option.")
+            return {"status": 200, "body": self.receipt(receipt_match[1])}
         match = re.fullmatch(rf"translations/({ID})", path)
         if method == "GET" and match:
-            return await self.poll(match[1])
+            if set(query) - {"inspectUnknown"}:
+                raise ExportError("Unsupported translation inspection option.")
+            return await self.poll(match[1], inspect_unknown=boolean(query.get("inspectUnknown", False)))
         match = re.fullmatch(rf"documents/d/({ID})/externaldata/([^/]+)", path)
         if method == "GET" and match:
             return await self.download(match[1], match[2], headers)
@@ -351,11 +527,11 @@ class UIExports:
                         raise ExportError("Unsupported assembly export options.", 501)
                     supplied.update(assembly)
             supplied["formatName"] = operation.split("/")[1].upper()
-            return await self.create(target, supplied)
+            return await self.create(target, supplied, receipt_id=receipt_id, receipt_request=receipt_request)
         if method == "POST" and operation == "translations" and target["kind"] in {"partstudios", "assemblies"}:
             if query:
                 raise ExportError("Translation options belong in the JSON body.")
-            return await self.create(target, body)
+            return await self.create(target, body, receipt_id=receipt_id, receipt_request=receipt_request)
         if method != "GET" or operation not in {"stl", "gltf", "parasolid"} or target["kind"] == "assemblies":
             raise ExportError("Use the translations route for asynchronous exports; this route has no verified UI mapping.", 501)
         query = dict(query)

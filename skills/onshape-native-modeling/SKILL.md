@@ -143,6 +143,27 @@ purpose and cannot verify current editor visibility.
 Finish with the resulting Onshape link, changes, measurements/verification, and
 any incomplete behavior. Render views only when a visual question remains.
 
+## Unexpected behavior and bug discovery
+
+When a tool fails unexpectedly, returns partial or contradictory results, or
+verification disagrees with the requested result, notify the user promptly.
+Include the failed operation, expected versus observed behavior, and the trace
+from the error itself (trace ID and relevant file/function/line locations).
+Keep any returned artifact/snapshot IDs for investigation. If no error trace was
+returned, give a short trace of the actual tool calls and observed results; do
+not invent a stack trace. Distinguish suspected bugs from confirmed causes and
+ordinary input errors or documented limitations. Omit credentials and private
+payloads from user-facing reports.
+
+After finding a bug, try to keep going to find as many distinct bugs as possible
+within the requested task. Inspect current state, try supported alternatives,
+and exercise independent steps; do not stop at the first failure or hide it when
+a workaround succeeds. Keep a deduplicated list of findings and traces for the
+final response. Do not repeatedly reproduce the same failure without new
+evidence, replay uncertain writes, bypass backoff, or expand mutation scope.
+Stop only the affected steps when state is uncertain or further work risks
+damage, and continue safe independent checks. Report any remaining blockers.
+
 ## Connection and reference details
 
 This skill works in Codex and Claude Code. In Claude Code, invoke it as

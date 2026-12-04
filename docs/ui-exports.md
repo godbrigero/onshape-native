@@ -187,3 +187,59 @@ It is private runtime research data and is not included in releases.
 Offline tests exercise these mappings, persistence, selection, units, binary
 transfer, errors, auth, and refusal of public paths. Live validation remains
 necessary before claiming full interchangeability for R3's actual export calls.
+
+
+## Durable local receipts and read-only recovery
+
+A companion advertising `export_receipts_v1` accepts a random 32-character lowercase
+hex `X-Onshape-Native-Receipt` header on native POST exports. The caller must save
+this ID before sending. It stays on loopback and is never forwarded to Onshape.
+Before dispatching the UI operation, the companion atomically saves the job and
+binds the receipt to the exact method, compatibility path and JSON body. Reusing
+a receipt for another request is a conflict; repeating the same receipt returns
+the saved job without another upstream submission.
+
+`GET /native/api/v17/exportreceipts/{receiptId}` reads that binding and translation
+locally, with the same bearer/host/origin checks. It returns `request`, its canonical
+SHA-256, and `translation`. No listing or public API fallback is provided. A missing
+receipt is not proof that a submission was never sent and never authorizes a replay.
+Keep the runtime/cache directory across reinstalls and companion restarts.
+
+Lost replies retain `translationId` and `submissionOutcome: unknown` where possible.
+Default polling still fails closed for unknown submissions. Explicit
+`GET /native/api/v17/translations/{id}?inspectUnknown=true` performs a read-only
+inspection of the persisted job's unique connection notification. Only a matching
+native download with the original document/file identity can resolve it. An unrelated
+notification never supplies a file. No match remains unresolved; recheck later without
+creating another export. Definite HTTP rejections retain their actual status and,
+for 429, the original observed deadline.
+
+Actual UI 429s are cached by upstream method/path, across compatibility aliases and
+restarts. A local hold is HTTP409 with `onshape_native_resource_backoff_active`,
+`request_sent:false`, and `upstream_backoff`; it is not a fresh HTTP429 and does not
+restart Retry-After. Expired holds permit a later explicit request; unknown resets
+are never guessed. Working unrelated operations and complete cached files remain
+available. Neither receipt lookup nor local holds add Onshape or `/features` calls.
+
+
+## Local upload source scope
+
+MCP file uploads read files in the tool server process. A host can set
+`ONSHAPE_NATIVE_UPLOAD_SCOPE` to an explicit JSON read policy, for example:
+
+```json
+{"rules":[{"path":"/work/platform","access":"read"},{"path":"/work/platform/examples/robots","access":"deny"},{"path":"/work/platform/examples/robots/selected","access":"read"}]}
+```
+
+Upload paths and policy roots are resolved before any upload source is opened.
+The most-specific matching rule wins; equal-specificity conflicts deny. Files
+outside every read root, denied siblings, and symlinks escaping into those paths
+are refused before opening a source or sending an upload. A configured malformed
+or empty policy fails locally. An unset policy preserves standalone explicit
+local-file uploads. R3 Agent-tab sessions supply their project/platform read
+boundary without changing the user's account configuration.
+
+This optional upload-path check does not replace an execution sandbox. Existing
+bearer, host, origin, transfer-size and no-replay checks remain in effect. The
+companion advertises `scoped_uploads_v1`; no extension change is needed.
+
