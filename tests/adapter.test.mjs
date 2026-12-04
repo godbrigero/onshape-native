@@ -37,9 +37,10 @@ function setup(definition, current=false, elementMicro=null){
     documentClientCache:{getModelTreeState:()=>({diffableModelTree:{getRoot:()=>({children:[]})}})},
     elementConnection:{callAndPromise:async m=>{sent.push(m);return {errorEnum:0};}}};
   const modules = {27940:{CJP:()=>{},D0n:()=>{},Folder,Location},3392:{GI:{getOpenDocumentController:()=>controller}}};
-  if (current === '1.223') {
-    modules[58519]=modules[27940]; modules[94403]=modules[3392];
-    modules[17722]={E15:{Location}}; delete modules[58519].Location;
+  if (current === '1.223' || current === '2026-12-04') {
+    const [controllerId, registryId] = current === '1.223' ? [94403, 17722] : [86407, 96119];
+    modules[58519]=modules[27940]; modules[controllerId]=modules[3392];
+    modules[registryId]={E15:{Location}}; delete modules[58519].Location;
     delete modules[27940]; delete modules[3392];
   } else if (current) { modules[96402]=modules[27940]; modules[87539]=modules[3392]; delete modules[27940]; delete modules[3392]; }
   const chunks=[];chunks.push=value=>{Array.prototype.push.call(chunks,value);value[2](id=>modules[id]);};
@@ -137,14 +138,19 @@ test('missing message classes fail before native RPC',async()=>{
   assert.match((await pageCommand({kind:'state',target})).error,/96402:message-classes-missing/);assert.equal(sent.length,0);
 });
 
-test('1.223 profile resolves state and nested serializer-registry types', async()=>{
-  setup(undefined,'1.223');
-  assert.equal((await pageCommand({kind:'state',target})).microversion,micro);
-  const result=await pageCommand({kind:'native',target,command:'partstudiofolders.GBTUiCreateFolder',
-    body:{folderName:'Test',begin:{$type:'tree.GBTInsertionLocation',nodeId:'start'}},expected_microversion:micro});
-  assert.equal(result.error,undefined);assert.equal(sent.length,1);
-  assert.ok(sent[0].begin instanceof Location);assert.equal(sent[0].begin.nodeId,'start');
-});
+for (const profile of ['1.223', '2026-12-04']) {
+  test(`${profile} profile resolves state and nested serializer-registry types`, async()=>{
+    setup(undefined,profile);
+    const health=await pageCommand({kind:'editor_health',target});
+    assert.equal(health.error,undefined);
+    assert.equal(health.microversion,micro);
+    assert.equal((await pageCommand({kind:'state',target})).microversion,micro);
+    const result=await pageCommand({kind:'native',target,command:'partstudiofolders.GBTUiCreateFolder',
+      body:{folderName:'Test',begin:{$type:'tree.GBTInsertionLocation',nodeId:'start'}},expected_microversion:micro});
+    assert.equal(result.error,undefined);assert.equal(sent.length,1);
+    assert.ok(sent[0].begin instanceof Location);assert.equal(sent[0].begin.nodeId,'start');
+  });
+}
 
 test('both injected bootstraps remain identical',()=>{
   const bootstrap=file=>readFileSync(new URL(file,import.meta.url),'utf8')
@@ -160,7 +166,7 @@ test('both adapters identify unavailable module roles without scanning or sendin
     });globalThis.webpackChunkNewton=chunks;
     const result=await adapter({kind:'state',target,operation:'inspect'});
     assert.match(result.error,new RegExp(`${missing===58519?'classes':'controller'}:${missing}:module-unavailable`));
-    assert.deepEqual(requested,missing===58519?[58519,96402,27940]:[58519,94403,96402,27940]);
+    assert.deepEqual(requested,missing===58519?[58519,58519,96402,27940]:[58519,86407,58519,94403,96402,27940]);
     assert.equal(sent.length,0);
   }
 });

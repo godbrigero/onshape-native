@@ -6,7 +6,7 @@ export async function displayCommand(job) {
     const path = `/documents/${target.did}/w/${target.wid}/e/${target.eid}`;
     if (location.origin !== 'https://cad.onshape.com' || location.pathname !== path || new URLSearchParams(location.search).has('configuration'))
       throw new Error('Display target navigated or is configured. Use the exact unconfigured workspace tab.');
-  // Verified profiles: 1.223.1793347967158 (2026-11-07), 2026-10-20, original 1.221.
+  // Verified profiles: 2026-12-04, 1.223.1793347967158 (2026-11-07), 2026-10-20, original 1.221.
   // Keep this bootstrap identical in both injected functions (no worker closures).
   let require;
   const chunks = globalThis.webpackChunkNewton;
@@ -16,6 +16,7 @@ export async function displayCommand(job) {
   if (chunks.at(-1)?.[0]?.[0] === marker) chunks.pop();
   if (typeof require !== "function") throw new Error("Onshape webpack runtime is not initialized; wait for the editor.");
   const profiles = [
+    {classes:58519, controller:86407, registry:96119, sidebar:62454},
     {classes:58519, controller:94403, registry:17722, sidebar:62454},
     {classes:96402, controller:87539, registry:49857, sidebar:65443},
     {classes:27940, controller:3392, registry:45867, sidebar:64725}

@@ -42,9 +42,10 @@ function setup({parentHidden=false,offline=false,current=false,elementRevision=n
   }}};
  controller.connection.callAndPromise=controller.elementConnection.callAndPromise;
  const modules={27940:classes,3392:{GI:{getOpenDocumentController:()=>controller}},64725:{V:{itemsByPath:new Map(items.map((v,i)=>[String(i),v]))}}};
- if(current==='1.223') {
-  modules[58519]=modules[27940];modules[94403]=modules[3392];modules[62454]=modules[64725];
-  modules[17722]={E15:{Occurrence:classes['assembly.GBTOccurrence']}};delete classes['assembly.GBTOccurrence'];
+ if(current==='1.223' || current==='2026-12-04') {
+  const [controllerId, registryId] = current === '1.223' ? [94403, 17722] : [86407, 96119];
+  modules[58519]=modules[27940];modules[controllerId]=modules[3392];modules[62454]=modules[64725];
+  modules[registryId]={E15:{Occurrence:classes['assembly.GBTOccurrence']}};delete classes['assembly.GBTOccurrence'];
   delete modules[27940];delete modules[3392];delete modules[64725];
  } else if(current) {modules[96402]=modules[27940];modules[87539]=modules[3392];modules[65443]=modules[64725];delete modules[27940];delete modules[3392];delete modules[64725];}
  const chunks=[];chunks.push=value=>{Array.prototype.push.call(chunks,value);value[2](id=>modules[id]);};globalThis.webpackChunkNewton=chunks;
@@ -88,14 +89,17 @@ test('wrong URL fails before any editor operation',async()=>{
 test('current captured frontend profile resolves display rows',async()=>{
  setup({current:true});assert.equal((await run('inspect')).complete,true);
 });
-test('1.223 profile resolves sidebar, registry-only types and visibility enum',async()=>{
- const env=setup({current:'1.223'});const state=await run('inspect');
- assert.equal(state.complete,true);assert.equal(state.rows.at(-1).effective_visible,true);
- const result=await run('visibility',{changes:[{reference:state.rows.at(-1).reference,visible:false}],expected_state:fingerprint(state)});
- assert.equal(result.verified,true);assert.equal(env.sent.length,1);
- assert.equal(env.sent[0].featureOccurrenceVisibilityCalls[0].visibility,1);
- env.modules[62454]={};assert.match((await run('inspect')).error,/sidebar-registry-missing:62454/);
-});
+for (const profile of ['1.223', '2026-12-04']) {
+ test(`${profile} profile resolves sidebar, registry-only types and visibility enum`,async()=>{
+  const env=setup({current:profile});const state=await run('inspect');
+  assert.equal(state.error,undefined);
+  assert.equal(state.complete,true);assert.equal(state.rows.at(-1).effective_visible,true);
+  const result=await run('visibility',{changes:[{reference:state.rows.at(-1).reference,visible:false}],expected_state:fingerprint(state)});
+  assert.equal(result.verified,true);assert.equal(env.sent.length,1);
+  assert.equal(env.sent[0].featureOccurrenceVisibilityCalls[0].visibility,1);
+  env.modules[62454]={};assert.match((await run('inspect')).error,/sidebar-registry-missing:62454/);
+ });
+}
 test('missing controller fails before display mutation with bootstrap diagnostic',async()=>{
  const env=setup({current:true});env.modules[87539]={};
  assert.match((await run('visibility')).error,/87539:controller-accessor-missing/);assert.equal(env.sent.length,0);
