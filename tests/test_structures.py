@@ -234,13 +234,26 @@ def test_distinct_assembly_and_document_revisions():
         Structures.check_display_revision(native, {**display, "microversion": M})
 
 
-@pytest.mark.asyncio
-async def test_ready_state_waits_for_assembly_sidebar(monkeypatch):
+@pytest.mark.parametrize("options, tree", [
+    ({"assembly": True}, {"assemblyTreeValid": True}),
+    ({"expect_features": True}, {"tree": {"children": [{"featureId": "sketch"}]}}),
+])
+async def test_ready_state_waits_for_nonempty_sidebar(monkeypatch, options, tree):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    ready = {"assemblyTreeValid": True, "microversion": M}
+    ready = {**tree, "microversion": M}
     rpc = AsyncMock(side_effect=[{"tab_id": 23}, {"microversion": M}, ready])
     monkeypatch.setattr("onshape_native.structure_service.asyncio.sleep", AsyncMock())
     service = Structures(SimpleNamespace(client=SimpleNamespace(command=rpc)))
-    assert await service.ready_state(target_from_url(URL), assembly=True) == ready
+    assert await service.ready_state(target_from_url(URL), **options) == ready
     assert rpc.await_count == 3
+
+
+async def test_ready_state_returns_empty_studio_immediately():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    ready = {"microversion": M, "tree": {"children": []}}
+    rpc = AsyncMock(side_effect=[{"tab_id": 23}, ready])
+    service = Structures(SimpleNamespace(client=SimpleNamespace(command=rpc)))
+    assert await service.ready_state(target_from_url(URL), expect_features=False) == ready
+    assert rpc.await_count == 2

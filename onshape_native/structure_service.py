@@ -54,7 +54,7 @@ class Structures:
             return tree_page(self.s.store,data,snapshot,parent_id,recursive,offset,limit,query,node_id,detail="full")
         return page_tree(self.s.store, data, snapshot, parent_id, recursive, offset, limit)
 
-    async def ready_state(self, target, *, assembly=False):
+    async def ready_state(self, target, *, assembly=False, expect_features=False):
         if target["wvm"] != "w" or target.get("configuration") or not target.get("eid"):
             raise OnshapeError("Native sidebar editing requires an unconfigured workspace element URL.")
         native = {"did": target["did"], "wid": target["wvmid"], "eid": target["eid"]}
@@ -62,8 +62,12 @@ class Structures:
         for attempt in range(5):
             try:
                 state = await self.s.client.command({"kind": "state", "target": native, "tab_id": opened.get("tab_id")})
-                # An open editor can have a document revision before the assembly tree arrives.
-                if not assembly or state.get("assemblyTreeValid") or attempt == 4:
+                # Editors can have a document revision before their tree is populated.
+                waiting = assembly and not state.get("assemblyTreeValid")
+                if expect_features:
+                    children = (state.get("tree") or {}).get("children") or []
+                    waiting = not any(node.get("featureId") for node in children)
+                if not waiting or attempt == 4:
                     return state
             except OnshapeError:
                 if attempt == 4: raise
@@ -119,7 +123,7 @@ class Structures:
         elif kind == "PARTSTUDIO":
             features = await self.s.call("getPartStudioFeatures", pinned, {"configuration": target["configuration"], "noSketchGeometry": True})
             if target["wvm"] == "w" and not target["configuration"]:
-                native = await self.ready_state(target)
+                native = await self.ready_state(target, expect_features=bool(features.get("features")))
                 if native["microversion"] != data["microversion"]:
                     raise OnshapeError("Document changed during sidebar snapshot. Read element_tree again.")
                 rows, issues = feature_rows(native, features)
