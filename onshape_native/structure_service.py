@@ -54,17 +54,28 @@ class Structures:
             return tree_page(self.s.store,data,snapshot,parent_id,recursive,offset,limit,query,node_id,detail="full")
         return page_tree(self.s.store, data, snapshot, parent_id, recursive, offset, limit)
 
-    async def ready_state(self, target):
+    async def ready_state(self, target, *, assembly=False):
         if target["wvm"] != "w" or target.get("configuration") or not target.get("eid"):
             raise OnshapeError("Native sidebar editing requires an unconfigured workspace element URL.")
         native = {"did": target["did"], "wid": target["wvmid"], "eid": target["eid"]}
         opened = await self.s.client.command({"kind": "open", "target": native})
         for attempt in range(5):
             try:
-                return await self.s.client.command({"kind": "state", "target": native, "tab_id": opened.get("tab_id")})
+                state = await self.s.client.command({"kind": "state", "target": native, "tab_id": opened.get("tab_id")})
+                # An open editor can have a document revision before the assembly tree arrives.
+                if not assembly or state.get("assemblyTreeValid") or attempt == 4:
+                    return state
             except OnshapeError:
                 if attempt == 4: raise
-                await asyncio.sleep(.25 * (attempt+1))
+            await asyncio.sleep(.25 * (attempt+1))
+
+    @staticmethod
+    def check_display_revision(native, observed):
+        # A change on an unrelated tab advances the document but leaves the assembly revision intact.
+        if observed.get("document_microversion", observed["microversion"]) != native["microversion"]:
+            raise OnshapeError("Document changed during display capture. Refresh element_tree.")
+        if observed["microversion"] != (native.get("element_microversion") or native["microversion"]):
+            raise OnshapeError("Assembly changed during display capture. Refresh element_tree.")
 
     async def capture_element(self, url):
         target = target_from_url(url)
@@ -80,7 +91,7 @@ class Structures:
             rows, issues = assembly_rows(definition)
             occurrences_complete = not issues
             if target["wvm"] == "w" and not target["configuration"]:
-                native = await self.ready_state(target)
+                native = await self.ready_state(target, assembly=True)
                 if native["microversion"] != data["microversion"]:
                     raise OnshapeError("Document changed during assembly sidebar snapshot. Refresh element_tree.")
                 sidebar, sidebar_issues = assembly_sidebar_rows(native)
@@ -90,8 +101,7 @@ class Structures:
                     display = Display(self.s)
                     display_target, display_tab = await display.target(url, native.get("tab_id"))
                     observed = await display.command(display_target, display_tab, "inspect")
-                    if observed["microversion"] != data["microversion"]:
-                        raise OnshapeError("Document changed during display capture. Refresh element_tree.")
+                    self.check_display_revision(native, observed)
                     display_snapshot = display.snapshot(url, display_target, display_tab, observed)
                     by_path = {r["tree_path"]: r for r in observed["rows"]}
                     for row in sidebar:
