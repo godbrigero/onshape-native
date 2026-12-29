@@ -221,3 +221,39 @@ async def test_element_history_compares_ids_not_description_labels(tmp_path):
 @pytest.mark.parametrize("url", ["http://cad.onshape.com/documents/a", "https://evil.example/documents/a", URL.replace("/w/","/x/")])
 def test_wrong_origin_and_malformed_url(url):
     with pytest.raises(OnshapeError):target_from_url(url)
+
+
+def test_distinct_assembly_and_document_revisions():
+    native = {"microversion": M, "element_microversion": OLD}
+    display = {"microversion": OLD, "document_microversion": M}
+    Structures.check_display_revision(native, display)
+    Structures.check_display_revision({"microversion": M}, {"microversion": M})
+    with pytest.raises(OnshapeError, match="Document changed"):
+        Structures.check_display_revision(native, {**display, "document_microversion": H})
+    with pytest.raises(OnshapeError, match="Assembly changed"):
+        Structures.check_display_revision(native, {**display, "microversion": M})
+
+
+@pytest.mark.parametrize("options, tree", [
+    ({"assembly": True}, {"assemblyTreeValid": True}),
+    ({"expect_features": True}, {"tree": {"children": [{"featureId": "sketch"}]}}),
+])
+async def test_ready_state_waits_for_nonempty_sidebar(monkeypatch, options, tree):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    ready = {**tree, "microversion": M}
+    rpc = AsyncMock(side_effect=[{"tab_id": 23}, {"microversion": M}, ready])
+    monkeypatch.setattr("onshape_native.structure_service.asyncio.sleep", AsyncMock())
+    service = Structures(SimpleNamespace(client=SimpleNamespace(command=rpc)))
+    assert await service.ready_state(target_from_url(URL), **options) == ready
+    assert rpc.await_count == 3
+
+
+async def test_ready_state_returns_empty_studio_immediately():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    ready = {"microversion": M, "tree": {"children": []}}
+    rpc = AsyncMock(side_effect=[{"tab_id": 23}, ready])
+    service = Structures(SimpleNamespace(client=SimpleNamespace(command=rpc)))
+    assert await service.ready_state(target_from_url(URL), expect_features=False) == ready
+    assert rpc.await_count == 2

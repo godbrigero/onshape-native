@@ -72,10 +72,10 @@ and assembly references. The catalog separates `client-schema`, `observed` and
 `replay_verified` evidence. Do not equate 484 entries with 484 verified commands.
 
 Native RPC schema evidence was captured on build `1.221.89963.13d10d36cb23`.
-The adapters also support the source-verified `1.223.1793347967158` mapping
-([2026-11-07 evidence](evidence/frontend-2026-11-07.md)), while retaining both
-earlier profiles. This mapping update does not revalidate every RPC. They use the
-running serializer and connection, not replayed WebSocket byte packets. They may
+The adapters support [1.225.1797883980868](evidence/frontend-2026-12-29.md)
+and retain the December 4, [1.223](evidence/frontend-2026-11-07.md), October
+and original profiles. Live validation covers the commands listed for each build.
+The adapters use the running serializer and connection. A command may
 need an editor transaction, subscription or explicit null defaults. Frontend
 updates can require fresh Network research and adapter changes.
 
